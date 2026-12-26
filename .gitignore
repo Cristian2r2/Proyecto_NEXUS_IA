@@ -1,15 +1,6 @@
-﻿# Entorno virtual y caché
-.venv/
+﻿.env
 __pycache__/
 *.py[cod]
-*.sqlite3-journal
-
-# Secretos y base de datos local
-.env
-data/*.db
-data/*.sqlite
-data/*.sqlite3
-
-# Archivos temporales de sistema/editor
-.DS_Store
-Thumbs.db
+venv/
+.venv/
+*.log

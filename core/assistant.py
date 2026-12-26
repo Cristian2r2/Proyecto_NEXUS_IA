@@ -5,9 +5,81 @@ import unicodedata
 
 from config import Settings
 from core.memory import Memory
-from local.local_brain import LocalBrain, _strip_think_blocks
+from local.local_brain import (
+    LocalBrain,
+    _FAKE_CONFIRM_RE,
+    _extract_json_list,
+    _strip_think_blocks,
+)
 
 logger = logging.getLogger(__name__)
+
+_TOPIC_CANONICAL_MAP = {
+    "familia": "Familia",
+    "ubicacion": "Ubicación",
+    "ubicación": "Ubicación",
+    "residencia": "Ubicación",
+    "moto": "Motocicletas",
+    "motos": "Motocicletas",
+    "motocicleta": "Motocicletas",
+    "motocicletas": "Motocicletas",
+    "vehiculo": "Vehículos",
+    "vehículos": "Vehículos",
+    "vehiculos": "Vehículos",
+    "persona": "Personas",
+    "personas": "Personas",
+    "proyecto": "Proyectos",
+    "proyectos": "Proyectos",
+    "universidad": "Universidad",
+    "estudio": "Estudio",
+    "estudios": "Estudio",
+    "estudios y actividades": "Estudio",
+    "preferencias": "Preferencias",
+    "preferencia": "Preferencias",
+}
+
+_VEHICLE_TOPICS = {"motocicletas", "vehiculos"}
+
+_LEADING_ARTICLE_RE = re.compile(
+    r"^(?:el|la|los|las|un|una|unos|unas|su|sus)\s+",
+    flags=re.IGNORECASE,
+)
+
+_VEHICLE_REPLACE_RE = re.compile(
+    r"\b(?P<owner>[a-záéíóúñ]{2,})\s+"
+    r"(?:vendio|vendió|cambio|cambió|reemplazo|reemplazó)\s+"
+    r"(?:la|el|su|una|un)?\s*(?P<old_vehicle>.+?)\s+"
+    r"(?:y\s+ahora\s+(?:tiene|maneja|usa)|por\s+(?:una|un|el|la)?)\s+"
+    r"(?P<new_vehicle>.+)$",
+    flags=re.IGNORECASE,
+)
+
+_VEHICLE_EXPLICIT_SWAP_RE = re.compile(
+    r"\b(?:cambia|actualiza|corrige)\s+(?:la\s+moto|el\s+vehiculo|el\s+vehículo)?\s*"
+    r"(?P<old_vehicle>.+?)\s*(?:,?\s*(?:ya\s+que\s+(?:el|ella|kike)?\s*(?:tiene\s+nuevamente|volvio\s+a\s+tener|recupero)|por)\s+)"
+    r"(?P<new_vehicle>.+)$",
+    flags=re.IGNORECASE,
+)
+
+_VEHICLE_RETURN_RE = re.compile(
+    r"\b(?:(?P<owner>[a-záéíóúñ]{2,})\s+)?(?:volvio|volvió|regreso|regresó)\s+a\s+tener\s+"
+    r"(?:la|el|su|una|un)?\s*(?P<vehicle>.+)$",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_json_object(text: str) -> dict:
+    cleaned = _strip_think_blocks(text)
+    decoder = json.JSONDecoder()
+    for i, ch in enumerate(cleaned):
+        if ch == "{":
+            try:
+                data, _ = decoder.raw_decode(cleaned[i:])
+                if isinstance(data, dict):
+                    return data
+            except json.JSONDecodeError:
+                continue
+    return {}
 
 
 class PersonalAssistant:
@@ -27,30 +99,260 @@ class PersonalAssistant:
         if hasattr(self, "memory") and self.memory:
             self.memory.close()
 
-    # Procesar los mensajes del usuario
+    def _system_state_entry(self) -> tuple[str, str]:
+        """Inventario real del sistema para anclar respuestas y evitar contradicciones."""
+        memories = self.memory.get_memories_with_ids()
+        projects = self.memory.get_projects()
+        pending_type = self.pending_action["type"] if self.pending_action else "ninguna"
+        pending_projects = [p[1] for p in projects if (p[6] or "").strip()]
+        pending_label = ", ".join(pending_projects[:3]) if pending_projects else "ninguno"
+
+        summary = (
+            f"Motor: ollama:{self.settings.ollama_model}. "
+            f"Persistencia: sqlite ({len(memories)} recuerdos, {len(projects)} proyectos). "
+            f"Acción pendiente: {pending_type}. "
+            f"Proyectos con pendientes: {pending_label}. "
+            "Módulos activos: local_brain, memory, confirmaciones. "
+            "Módulos inactivos: web_search, voz, ui, mysql. "
+            "Memoria contextual: ya implementada y activa; no la marques como pendiente. "
+            "Regla: no declares capacidades fuera de este inventario."
+        )
+        return ("estado_sistema", summary)
+
+    def _is_status_query(self, message_lower: str) -> bool:
+        normalized = self._normalize_text(message_lower)
+        triggers = (
+            "estas operativa",
+            "estado del sistema",
+            "diagnostico",
+            "que modulos tienes",
+            "modulos activos",
+            "modulos inactivos",
+        )
+        return any(t in normalized for t in triggers)
+
+    def _format_status_response(self) -> str:
+        memories = self.memory.get_memories_with_ids()
+        projects = self.memory.get_projects()
+        pending = self.pending_action["type"] if self.pending_action else "ninguna"
+        return (
+            f"Núcleo local activo con {self.settings.ollama_model} y SQLite "
+            f"({len(memories)} recuerdos, {len(projects)} proyectos). "
+            "Activos: memoria, cerebro local, confirmaciones. "
+            "Inactivos: búsqueda web, voz, interfaz gráfica, MySQL. "
+            f"Acción pendiente: {pending}."
+        )
+
+    def _canonical_topic(self, topic: str) -> str:
+        cleaned = (topic or "").strip()
+        key = self._normalize_text(cleaned)
+        return _TOPIC_CANONICAL_MAP.get(key, cleaned)
+
+    def _select_relevant_contextual_memories(
+        self,
+        message: str,
+        memories: list,
+        limit: int = 30,
+    ) -> list:
+        """Prioriza coincidencias con el mensaje y rellena con los registros más recientes."""
+        if not memories:
+            return []
+
+        keywords = [
+            w for w in self._normalize_text(message).split()
+            if len(w) >= 3
+        ]
+        scored = []
+        for idx, mem in enumerate(memories):
+            haystack = self._normalize_text(
+                f"{mem[1]} {mem[2]} {mem[3]} {mem[4]}"
+            )
+            hits = sum(1 for kw in keywords if kw in haystack)
+            scored.append((hits, idx, mem))
+
+        scored.sort(key=lambda item: (-item[0], -item[1]))
+        selected = [item[2] for item in scored[:limit]]
+        selected.sort(key=lambda m: m[0])
+        return selected
+
+    def _save_contextual_memory_dedup(
+        self,
+        topic: str,
+        entity: str,
+        relationship: str,
+        context: str,
+        source_id: int | None = None,
+    ) -> bool:
+        canon_topic = self._canonical_topic(topic)
+        norm_topic = self._normalize_text(canon_topic)
+        norm_entity = self._normalize_text(entity)
+        norm_rel = self._normalize_text(relationship)
+        norm_ctx = self._normalize_text(context)
+
+        existing = self.memory.get_contextual_memories(limit=200)
+        for row in existing:
+            r_topic = self._normalize_text(row[1])
+            r_entity = self._normalize_text(row[2])
+            r_rel = self._normalize_text(row[3])
+            r_ctx = self._normalize_text(row[4])
+            if (
+                r_topic == norm_topic
+                and r_entity == norm_entity
+                and r_rel == norm_rel
+                and r_ctx == norm_ctx
+            ):
+                logger.warning(
+                    "Memoria contextual omitida por duplicado exacto: %s / %s",
+                    canon_topic,
+                    entity,
+                )
+                return False
+
+        saved = self.memory.save_contextual_memory(
+            topic=canon_topic,
+            entity=entity.strip(),
+            relationship=relationship.strip(),
+            context=context.strip(),
+            source_id=source_id,
+        )
+        if not saved:
+            logger.warning(
+                "Fallo al guardar memoria contextual en SQLite: %s / %s",
+                canon_topic,
+                entity,
+            )
+        return saved
+
+    def _should_skip_intent_router(self, message_clean: str, norm_msg: str) -> bool:
+        greetings = {
+            "hola", "buenas", "buenos dias", "buenas tardes", "buenas noches",
+            "hey", "que tal", "como estas", "como estas?", "todo bien",
+        }
+        if norm_msg in greetings:
+            return True
+        is_question = message_clean.endswith("?") or norm_msg.startswith((
+            "que ", "quien ", "donde ", "cuando ", "como ", "cual ", "por que ",
+        ))
+        has_explicit_mutation = any(
+            marker in norm_msg
+            for marker in (
+                "ya no", "ahora vive", "ahora esta", "se mudo", "corrijo",
+                "escribiste mal", "reemplaza", "vendio", "compro",
+                "volvio a tener", "cambia la moto", "actualiza la moto",
+            )
+        )
+        return is_question and not has_explicit_mutation
+
+    def _classify_intent(self, message: str, existing_memories: list) -> str:
+        """Clasifica la intención de forma flexible sin listas rígidas de palabras clave."""
+        memories_preview = [
+            {
+                "id": m[0],
+                "topic": m[1],
+                "entity": m[2],
+                "relationship": m[3],
+                "context": m[4],
+            }
+            for m in existing_memories
+        ]
+
+        prompt = f"""
+Eres el enrutador de intenciones de Nexus. Clasifica el MENSAJE en UNA sola categoría:
+- "update": el usuario corrige, reemplaza, vende, cambia o actualiza un dato que YA existe en RECUERDOS EXISTENTES.
+- "save": el usuario afirma un hecho, dato personal, familiar, laboral o de propiedad (incluso si no está en RECUERDOS EXISTENTES o viene como "¿sabías que...?").
+- "chat": saludo, pregunta pura de consulta, duda o charla sin afirmar datos nuevos ni corregir.
+
+MENSAJE:
+{message}
+
+RECUERDOS EXISTENTES:
+{json.dumps(memories_preview, ensure_ascii=False)}
+
+Responde EXCLUSIVAMENTE con JSON:
+{{"intent": "chat"}}
+"""
+
+        try:
+            chat_kwargs = {
+                "model": self.settings.ollama_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "options": {"temperature": 0.0, "num_predict": 256},
+            }
+            try:
+                response = self.brain.client.chat(think=False, **chat_kwargs)
+            except TypeError:
+                response = self.brain.client.chat(**chat_kwargs)
+
+            msg_obj = response.get("message", {}) if isinstance(response, dict) else {}
+            result = _strip_think_blocks(msg_obj.get("content") or "")
+            data = _extract_json_object(result)
+            intent = data.get("intent")
+            if intent in ("update", "save", "chat"):
+                return intent
+            return "chat"
+        except Exception as error:
+            logger.warning("Error al clasificar intención: %s", error)
+            return "chat"
+
+    def _sanitize_history_content(self, role: str, content: str) -> str:
+        if role != "assistant":
+            return content
+        if not _FAKE_CONFIRM_RE.search(content):
+            return content
+        lines = [
+            line for line in content.splitlines()
+            if not _FAKE_CONFIRM_RE.search(line)
+        ]
+        cleaned = "\n".join(lines).strip()
+        return cleaned or "Respuesta previa sin confirmación de memoria."
+
+    def _build_merged_history(self, message_clean: str) -> list:
+        recent = self.memory.get_recent(limit=self.settings.max_history)
+        relevant = self.memory.search_conversations(message_clean, limit=6)
+
+        merged = []
+        seen = set()
+
+        for conversation in reversed(relevant):
+            role = conversation["role"]
+            content = self._sanitize_history_content(role, conversation["content"])
+            key = (role, content)
+            if role in ("user", "assistant") and content.strip() and key not in seen:
+                seen.add(key)
+                merged.append((role, content))
+
+        for role, raw_content in recent:
+            content = self._sanitize_history_content(role, raw_content)
+            key = (role, content)
+            if role in ("user", "assistant") and content.strip() and key not in seen:
+                seen.add(key)
+                merged.append((role, content))
+
+        return merged[-self.settings.max_history :]
+
     def chat(self, message):
         message_clean = (message or "").strip()
         if not message_clean:
-            return "Estoy escuchando."
+            return "En línea."
 
         message_lower = message_clean.lower()
-
-        # Guardar siempre el turno del usuario para mantener historial coherente
         user_message_id = self.memory.save("user", message_clean)
 
-        # Comprobar si existe una operación pendiente
         if self.pending_action:
             response = self._confirm_action(message_clean)
             self.memory.save("assistant", response)
             return response
 
-        # Detectar posibles tareas terminadas
+        if self._is_status_query(message_lower):
+            response = self._format_status_response()
+            self.memory.save("assistant", response)
+            return response
+
         if self._is_completion_message(message_lower):
             response = self._process_completed_task(message_clean)
             self.memory.save("assistant", response)
             return response
 
-        # Consultar proyectos
         if any(
             phrase in message_lower
             for phrase in (
@@ -67,7 +369,6 @@ class PersonalAssistant:
             self.memory.save("assistant", response)
             return response
 
-        # Consultar detalles de un proyecto
         if any(
             phrase in message_lower
             for phrase in (
@@ -83,7 +384,6 @@ class PersonalAssistant:
             self.memory.save("assistant", response)
             return response
 
-        # Consultar tareas pendientes
         if any(
             phrase in message_lower
             for phrase in (
@@ -98,7 +398,6 @@ class PersonalAssistant:
             self.memory.save("assistant", response)
             return response
 
-        # Consultar historial de avances de proyectos
         if any(
             phrase in message_lower
             for phrase in (
@@ -114,7 +413,6 @@ class PersonalAssistant:
             self.memory.save("assistant", response)
             return response
 
-        # Consultar recuerdos
         if any(
             phrase in message_lower
             for phrase in (
@@ -131,7 +429,6 @@ class PersonalAssistant:
             self.memory.save("assistant", response)
             return response
 
-        # Eliminar recuerdos
         if any(
             phrase in message_lower
             for phrase in (
@@ -144,7 +441,6 @@ class PersonalAssistant:
             self.memory.save("assistant", response)
             return response
 
-        # Actualizar recuerdos
         if any(
             phrase in message_lower
             for phrase in (
@@ -157,103 +453,129 @@ class PersonalAssistant:
             self.memory.save("assistant", response)
             return response
 
-        # Recuperar conversaciones recientes
-        history = self.memory.get_recent(limit=self.settings.max_history)
+        history = self._build_merged_history(message_clean)
 
-        # Recuperar conversaciones anteriores relevantes
-        relevant_conversations = self.memory.search_conversations(
-            message_clean,
-            limit=6,
-        )
-        recent_set = {(role, content) for role, content in history}
-        for conversation in reversed(relevant_conversations):
-            role = conversation["role"]
-            content = conversation["content"]
-            if (role, content) not in recent_set:
-                history.insert(0, (role, content))
-                recent_set.add((role, content))
-
-        # Identificar y guardar nuevos recuerdos permanentes
         memories_detected = self.brain.extract_memories(message_clean)
         for memory in memories_detected:
             self.memory.save_memory(memory["category"], memory["content"])
 
-        # Marcadores fuertes de corrección (evita bloquear recuerdos nuevos en frases cotidianas)
-        strong_correction_markers = (
-            "ya no",
-            "ahora tengo",
-            "ahora mi",
-            "me equivoqué",
-            "me equivoque",
-            "corrijo",
-            "en realidad",
-            "antes tenía",
-            "antes tenia",
-            "cambié",
-            "cambie",
+        all_contextual = self.memory.get_contextual_memories(limit=200)
+        relevant_contextual = self._select_relevant_contextual_memories(
+            message_clean,
+            all_contextual,
+            limit=30,
         )
-        is_correction = any(marker in message_lower for marker in strong_correction_markers)
 
-        if is_correction:
-            existing_memories = self.memory.get_contextual_memories(limit=100)
-            message_normalized = self._normalize_text(message_clean)
-            relevant_memories = []
+        norm_msg = self._normalize_text(message_clean)
+        update_markers = (
+            "ya no", "ahora vive", "ahora esta", "se mudo",
+            "cambio de", "corrijo", "escribiste mal", "no es ",
+            "en realidad", "reemplaza", "vendio", "compro",
+            "volvio a tener", "cambia la moto", "actualiza la moto",
+        )
+        save_markers = (
+            "se llama", "vive en", "esta viviendo en", "trabajo en",
+            "estudio en", "mi mama", "mi papa", "mi novia", "mi hermano",
+            "mi hermana",
+        )
+        is_question = message_clean.endswith("?") or norm_msg.startswith((
+            "que ", "quien ", "donde ", "cuando ", "como ", "cual ",
+        ))
 
-            for memory in existing_memories:
-                entity_normalized = self._normalize_text(memory[2])
-                relationship_normalized = self._normalize_text(memory[3])
-
-                if relationship_normalized in (
-                    "no propiedad",
-                    "no es propiedad",
-                    "no posee",
-                    "no pertenece",
-                ):
-                    continue
-
-                if entity_normalized and entity_normalized in message_normalized:
-                    relevant_memories.append(memory)
-
-            updates = self._detect_contextual_updates(message_clean, relevant_memories)
-            processed_ids = set()
-
-            for update in updates:
-                memory_id = update["memory_id"]
-                if memory_id in processed_ids:
-                    continue
-                processed_ids.add(memory_id)
-
-                updated = self.memory.update_contextual_memory(
-                    memory_id=memory_id,
-                    topic=update["topic"],
-                    entity=update["entity"],
-                    relationship=update["relationship"],
-                    context=update["context"],
-                    change_reason=update["reason"],
-                    source_id=user_message_id,
-                )
-                if updated and self.settings.debug:
-                    logger.debug("Nexus actualizó recuerdo contextual: %s", update["entity"])
+        if self._should_skip_intent_router(message_clean, norm_msg):
+            intent = "chat"
         else:
+            intent = self._classify_intent(message_clean, relevant_contextual)
+            if intent == "chat" and not is_question:
+                if relevant_contextual and any(m in norm_msg for m in update_markers):
+                    intent = "update"
+                elif any(m in norm_msg for m in save_markers):
+                    intent = "save"
+            elif is_question and intent == "save":
+                intent = "chat"
+
+        if self.settings.debug or self.brain.debug:
+            logger.debug("Intent resuelto: %s", intent)
+
+        update_miss_note = None
+
+        if intent == "update" and relevant_contextual:
+            updates = self._detect_contextual_updates(message_clean, relevant_contextual)
+            if updates:
+                update = updates[0]
+                update["topic"] = self._canonical_topic(update["topic"])
+                update["source_id"] = user_message_id
+                self.pending_action = {
+                    "type": "confirm_update_contextual_memory",
+                    **update,
+                }
+                original = next(
+                    (m for m in relevant_contextual if m[0] == update["memory_id"]),
+                    None,
+                )
+                old_label = f"{original[3]} ({original[4]})" if original else "valor anterior"
+                response = (
+                    f"Detecté una corrección en memoria contextual #{update['memory_id']} "
+                    f"({update['entity']}):\n"
+                    f"Antes: {old_label}\n"
+                    f"Ahora: {update['relationship']} ({update['context']})\n"
+                    "Responde 'sí' para actualizar en SQLite o 'no' para cancelar."
+                )
+                self.memory.save("assistant", response)
+                return response
+
             try:
                 contextual_memories_detected = self.brain.extract_contextual_memories(
                     message_clean
                 )
                 for memory in contextual_memories_detected:
-                    saved = self.memory.save_contextual_memory(
+                    saved = self._save_contextual_memory_dedup(
                         topic=memory["topic"],
                         entity=memory["entity"],
                         relationship=memory["relationship"],
                         context=memory["context"],
                         source_id=user_message_id,
                     )
-                    if saved and self.settings.debug:
+                    if saved and (self.settings.debug or self.brain.debug):
+                        logger.debug(
+                            "Nexus guardó recuerdo contextual tras update vacío: %s",
+                            memory["entity"],
+                        )
+            except Exception as error:
+                logger.warning("Error al guardar recuerdo tras update vacío: %s", error)
+
+            update_miss_note = (
+                "No existía un registro previo coincidente en SQLite para actualizar; "
+                "NO finjas que actualizaste ningún recuerdo ni uses el formato "
+                "'Actualizado recuerdo contextual #...' ni 'Confirmado en SQLite:'."
+            )
+        elif intent == "save":
+            try:
+                contextual_memories_detected = self.brain.extract_contextual_memories(
+                    message_clean
+                )
+                if not contextual_memories_detected:
+                    logger.warning(
+                        "Extracción contextual vacía en intent=save para: %r",
+                        message_clean,
+                    )
+                for memory in contextual_memories_detected:
+                    saved = self._save_contextual_memory_dedup(
+                        topic=memory["topic"],
+                        entity=memory["entity"],
+                        relationship=memory["relationship"],
+                        context=memory["context"],
+                        source_id=user_message_id,
+                    )
+                    if saved and (self.settings.debug or self.brain.debug):
                         logger.debug("Nexus guardó recuerdo contextual: %s", memory["entity"])
             except Exception as error:
                 logger.warning("Error al guardar recuerdos contextuales: %s", error)
 
-        # Construir contexto acotado para no saturar qwen3:4b
-        memories = list(self.memory.get_memories()[:15])
+        memories = [self._system_state_entry()]
+        if update_miss_note:
+            memories.append(("estado_sistema", update_miss_note))
+        memories.extend(self.memory.get_memories()[:14])
 
         projects = self.memory.get_projects()
         for project in projects[:5]:
@@ -293,14 +615,33 @@ class PersonalAssistant:
             history=history,
             memories=memories,
         )
+        response_norm = self._normalize_text(response or "")
+        already_warned = (
+            "no pude confirmar" in response_norm
+            or "no se emitio una confirmacion" in response_norm
+            or "no encontre un registro" in response_norm
+        )
+        if update_miss_note and _FAKE_CONFIRM_RE.search(response or "") and not already_warned:
+            logger.warning("Bloqueado eco falso de actualización tras update_miss_note.")
+            response = (
+                "No encontré un registro de vehículo compatible para actualizar en SQLite; "
+                "no se modificó ningún recuerdo."
+            )
         self.memory.save("assistant", response)
         return response
 
     def _confirm_action(self, message):
         answer = self._normalize_text(message)
+        first_word = answer.split()[0] if answer else ""
         action = self.pending_action
 
-        if answer in ("si", "sí", "confirmo", "dale", "ok", "correcto"):
+        if answer in ("si", "confirmo", "dale", "ok", "correcto") or first_word in (
+            "si",
+            "confirmo",
+            "dale",
+            "ok",
+            "correcto",
+        ):
             self.pending_action = None
             action_type = action.get("type")
 
@@ -311,16 +652,16 @@ class PersonalAssistant:
                 )
                 if ok:
                     return (
-                        f"Listo. Marqué como completada la tarea "
-                        f"'{action['task']}' en el proyecto {action['project_name']}."
+                        f"Registrado. Tarea '{action['task']}' cerrada "
+                        f"en {action['project_name']}."
                     )
-                return "No pude completar la tarea en la base de datos."
+                return "Sin cambios: no pude completar la tarea en SQLite."
 
             if action_type == "confirm_delete_memory":
                 ok = self.memory.delete_memory(action["memory_id"])
                 if ok:
-                    return f"Recuerdo #{action['memory_id']} eliminado."
-                return "No pude eliminar ese recuerdo."
+                    return f"Eliminado el recuerdo #{action['memory_id']}."
+                return "Sin cambios: no pude eliminar ese recuerdo."
 
             if action_type == "confirm_update_memory":
                 ok = self.memory.update_memory(
@@ -329,33 +670,59 @@ class PersonalAssistant:
                     action["content"],
                 )
                 if ok:
-                    return f"Recuerdo #{action['memory_id']} actualizado."
-                return "No pude actualizar ese recuerdo."
+                    return f"Actualizado el recuerdo #{action['memory_id']}."
+                return "Sin cambios: no pude actualizar ese recuerdo."
 
-        if answer in ("no", "cancelar", "cancela", "nop"):
+            if action_type == "confirm_update_contextual_memory":
+                ok = self.memory.update_contextual_memory(
+                    memory_id=action["memory_id"],
+                    topic=self._canonical_topic(action["topic"]),
+                    entity=action["entity"],
+                    relationship=action["relationship"],
+                    context=action["context"],
+                    change_reason=action["reason"],
+                    source_id=action.get("source_id"),
+                )
+                if ok:
+                    return (
+                        f"Actualizado recuerdo contextual #{action['memory_id']}: "
+                        f"{action['entity']} -> {action['relationship']} ({action['context']})."
+                    )
+                return "Sin cambios: no pude actualizar ese recuerdo contextual en SQLite."
+
+        if answer in ("no", "cancelar", "cancela", "nop") or first_word in (
+            "no",
+            "cancelar",
+            "cancela",
+            "nop",
+        ):
             self.pending_action = None
-            return "Entendido, operación cancelada. No modifiqué tu memoria."
+            return "Cancelado. Sin cambios en memoria."
 
-        return "Responde 'sí' para confirmar o 'no' para cancelar la operación pendiente."
+        action_label = action.get("type", "operación")
+        return (
+            f"Hay una confirmación abierta ({action_label}). "
+            "Responde 'sí' para aplicar o 'no' para cancelar."
+        )
 
     def _prepare_delete(self):
         memories = self.memory.get_memories_with_ids()
         if not memories:
-            return "No tengo recuerdos importantes guardados para eliminar."
+            return "Sin recuerdos permanentes para eliminar."
         memory_id, category, content = memories[0]
         self.pending_action = {
             "type": "confirm_delete_memory",
             "memory_id": memory_id,
         }
         return (
-            f"¿Confirmas que quieres eliminar el recuerdo #{memory_id} "
-            f"[{category}]: \"{content}\"? Responde 'sí' o 'no'."
+            f"Pendiente de confirmación: eliminar recuerdo #{memory_id} "
+            f"[{category}]: \"{content}\". ¿'sí' o 'no'?"
         )
 
     def _prepare_update(self):
         memories = self.memory.get_memories_with_ids()
         if not memories:
-            return "No tengo recuerdos importantes guardados para actualizar."
+            return "Sin recuerdos permanentes para actualizar."
         memory_id, category, content = memories[0]
         self.pending_action = {
             "type": "confirm_update_memory",
@@ -364,11 +731,122 @@ class PersonalAssistant:
             "content": content,
         }
         return (
-            f"Tengo listo para actualizar el recuerdo #{memory_id} [{category}]: "
-            f"\"{content}\". Responde 'sí' para confirmar o 'no' para cancelar."
+            f"Pendiente de confirmación: actualizar recuerdo #{memory_id} [{category}]: "
+            f"\"{content}\". ¿'sí' o 'no'?"
         )
 
-    # Detectar correcciones explícitas de recuerdos contextuales
+    def _strip_leading_article(self, value: str) -> str:
+        return _LEADING_ARTICLE_RE.sub("", (value or "").strip()).strip()
+
+    def _format_entity_name(self, value: str) -> str:
+        cleaned = self._strip_leading_article(value) or (value or "").strip()
+        return " ".join(
+            w.upper() if len(w) <= 3 and w.isalpha() else w.capitalize()
+            for w in cleaned.split()
+        )
+
+    def _fallback_vehicle_replacement(self, message: str, memories: list) -> list:
+        """Respaldo determinista para reemplazo, corrección o retorno de vehículo."""
+        norm_msg = self._normalize_text(message)
+        vehicle_candidates = [
+            m for m in memories
+            if self._normalize_text(self._canonical_topic(m[1])) in _VEHICLE_TOPICS
+        ]
+        if not vehicle_candidates:
+            return []
+
+        match = _VEHICLE_REPLACE_RE.search(norm_msg)
+        if match:
+            owner = match.group("owner").strip()
+            old_vehicle = self._strip_leading_article(match.group("old_vehicle"))
+            new_vehicle_raw = self._strip_leading_article(match.group("new_vehicle"))
+
+            owner_matches = [
+                m for m in vehicle_candidates
+                if owner in self._normalize_text(f"{m[2]} {m[3]} {m[4]}")
+            ]
+            if not owner_matches:
+                return []
+
+            old_matches = [
+                m for m in owner_matches
+                if old_vehicle and old_vehicle in self._normalize_text(f"{m[2]} {m[4]}")
+            ]
+            target = old_matches[0] if len(old_matches) == 1 else (
+                owner_matches[0] if len(owner_matches) == 1 else None
+            )
+            if not target:
+                return []
+
+            new_entity = self._format_entity_name(new_vehicle_raw or match.group("new_vehicle"))
+            old_entity = self._format_entity_name(target[2])
+            return [{
+                "memory_id": target[0],
+                "topic": self._canonical_topic(target[1]),
+                "entity": new_entity,
+                "relationship": target[3].strip() or "Propiedad",
+                "context": (
+                    f"Propiedad actual de {owner.capitalize()} "
+                    f"(reemplaza {old_entity}, reportado como vendido)."
+                ),
+                "reason": "Respaldo determinista por reemplazo explícito de vehículo.",
+                "evidence": message,
+            }]
+
+        swap_match = _VEHICLE_EXPLICIT_SWAP_RE.search(norm_msg)
+        if swap_match:
+            old_vehicle = self._strip_leading_article(swap_match.group("old_vehicle"))
+            new_vehicle_raw = self._strip_leading_article(swap_match.group("new_vehicle"))
+            candidates = [
+                m for m in vehicle_candidates
+                if "kike" in self._normalize_text(f"{m[2]} {m[3]} {m[4]}")
+            ] or vehicle_candidates
+            target = next(
+                (m for m in candidates if old_vehicle and old_vehicle in self._normalize_text(f"{m[2]} {m[4]}")),
+                candidates[0] if len(candidates) == 1 else None,
+            )
+            if not target:
+                return []
+            new_entity = self._format_entity_name(new_vehicle_raw or swap_match.group("new_vehicle"))
+            old_entity = self._format_entity_name(target[2])
+            return [{
+                "memory_id": target[0],
+                "topic": self._canonical_topic(target[1]),
+                "entity": new_entity,
+                "relationship": target[3].strip() or "Propiedad",
+                "context": f"Propiedad actual de Kike (reemplaza {old_entity}).",
+                "reason": "Respaldo determinista por corrección explícita de vehículo.",
+                "evidence": message,
+            }]
+
+        return_match = _VEHICLE_RETURN_RE.search(norm_msg)
+        if return_match:
+            owner = (return_match.group("owner") or "kike").strip()
+            vehicle_raw = self._strip_leading_article(return_match.group("vehicle"))
+            candidates = [
+                m for m in vehicle_candidates
+                if owner in self._normalize_text(f"{m[2]} {m[3]} {m[4]}")
+            ] or vehicle_candidates
+            target = candidates[0] if len(candidates) == 1 else next(
+                (m for m in candidates if owner == "kike"),
+                None,
+            )
+            if not target:
+                return []
+            new_entity = self._format_entity_name(vehicle_raw or return_match.group("vehicle"))
+            prev_entity = self._format_entity_name(target[2])
+            return [{
+                "memory_id": target[0],
+                "topic": self._canonical_topic(target[1]),
+                "entity": new_entity,
+                "relationship": target[3].strip() or "Propiedad",
+                "context": f"Propiedad actual de {owner.capitalize()} (retorna tras {prev_entity}).",
+                "reason": "Respaldo determinista por retorno explícito de vehículo.",
+                "evidence": message,
+            }]
+
+        return []
+
     def _detect_contextual_updates(self, message, memories):
         if not memories:
             return []
@@ -393,78 +871,159 @@ MENSAJE EXACTO DEL USUARIO:
 RECUERDOS EXISTENTES:
 {json.dumps(memories_information, ensure_ascii=False)}
 
-Devuelve exclusivamente una lista JSON con elementos que contengan:
-memory_id, topic, entity, relationship, context, reason, evidence.
-Si no hay corrección explícita, devuelve [].
+Si el usuario corrige, reemplaza, vende o actualiza un recuerdo existente, devuelve EXCLUSIVAMENTE una lista JSON con elementos que contengan:
+memory_id (int), topic (str), entity (str), relationship (str), context (str), reason (str), evidence (str).
+
+Reglas críticas:
+1. NO asocies cambios de vehículos/motocicletas a registros de personas, familia o ubicación.
+2. Si el mensaje indica que una persona vendió, cambió o reemplazó un vehículo por otro y existe un registro de vehículo/motocicleta de esa misma persona, propón actualizar ese memory_id (actualizando entity al vehículo vigente y reflejando el anterior como vendido/reemplazado en context).
+3. Conserva el topic canónico del registro original salvo que sea claramente erróneo.
+
+Ejemplo ficticio solo de formato:
+[
+  {{
+    "memory_id": 99,
+    "topic": "Vehículos",
+    "entity": "Bicicleta azul",
+    "relationship": "Propiedad",
+    "context": "Propiedad de Ana (reemplaza bicicleta roja).",
+    "reason": "El usuario indicó un cambio de vehículo.",
+    "evidence": "cambió su bicicleta roja por una azul"
+  }}
+]
+
+NUNCA copies el ejemplo ficticio. Si no hay corrección explícita sobre un registro compatible, devuelve [].
 """
 
         try:
-            result = _strip_think_blocks(
-                self.brain.reply(prompt, history=[], memories=[])
-            )
-            if self.settings.debug:
+            chat_kwargs = {
+                "model": self.settings.ollama_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "options": {"temperature": 0.0, "num_predict": 1024},
+            }
+            try:
+                response = self.brain.client.chat(think=False, **chat_kwargs)
+            except TypeError:
+                response = self.brain.client.chat(**chat_kwargs)
+
+            msg_obj = response.get("message", {}) if isinstance(response, dict) else {}
+            raw_content = msg_obj.get("content") or ""
+            result = _strip_think_blocks(raw_content)
+
+            if not result.strip():
+                thinking_preview = (msg_obj.get("thinking") or "")[:200]
+                logger.warning(
+                    "Corrección contextual sin content (posible saturación en thinking). preview=%r",
+                    thinking_preview,
+                )
+                return self._fallback_vehicle_replacement(message, memories)
+
+            if self.settings.debug or self.brain.debug:
                 logger.debug("Respuesta corrección contextual: %s", result)
 
-            start = result.find("[")
-            end = result.rfind("]")
-            if start == -1 or end == -1:
-                return []
-
-            data = json.loads(result[start : end + 1])
-            if not isinstance(data, list):
-                return []
+            data = _extract_json_list(result)
+            if not isinstance(data, list) or not data:
+                if self.settings.debug or self.brain.debug:
+                    logger.debug("Corrección contextual vacía para mensaje: %r", message)
+                return self._fallback_vehicle_replacement(message, memories)
 
             existing_ids = {memory[0] for memory in memories}
-            normalized_message = self._normalize_text(message)
             valid_updates = []
             processed_ids = set()
+            vehicle_words = {
+                "moto", "motocicleta", "vehiculo", "hero", "hunk", "pulsar",
+                "bajaj", "honda", "nx", "cb190", "suzuki", "sx", "gixxer",
+                "vendio", "compro", "cambio", "reemplazo",
+            }
 
             for item in data:
                 if not isinstance(item, dict):
                     continue
 
-                memory_id = item.get("memory_id")
+                raw_id = item.get("memory_id")
+                try:
+                    memory_id = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+
                 topic = item.get("topic")
                 entity = item.get("entity")
                 relationship = item.get("relationship")
                 context = item.get("context")
                 reason = item.get("reason")
-                evidence = item.get("evidence")
+                evidence = item.get("evidence") or message
 
-                if not isinstance(memory_id, int) or memory_id not in existing_ids:
-                    continue
-                if memory_id in processed_ids:
+                if memory_id not in existing_ids or memory_id in processed_ids:
                     continue
                 if not all(
                     isinstance(value, str) and value.strip()
-                    for value in (topic, entity, relationship, context, reason, evidence)
+                    for value in (topic, entity, relationship, context, reason)
                 ):
-                    continue
-                if self._normalize_text(evidence) not in normalized_message:
                     continue
 
                 original_memory = next(m for m in memories if m[0] == memory_id)
-                if self._normalize_text(entity) == self._normalize_text(original_memory[2]):
+
+                msg_tokens = {
+                    t for t in self._normalize_text(f"{message} {entity} {context}").split()
+                    if len(t) >= 3
+                }
+                orig_tokens = {
+                    t for t in self._normalize_text(
+                        f"{original_memory[1]} {original_memory[2]} {original_memory[3]} {original_memory[4]}"
+                    ).split()
+                    if len(t) >= 3
+                }
+
+                msg_has_vehicle = bool(msg_tokens & vehicle_words)
+                orig_has_vehicle = bool(orig_tokens & vehicle_words)
+
+                if msg_has_vehicle and not orig_has_vehicle:
+                    logger.warning(
+                        "Actualización descartada por cruce de dominio: msg=%r -> memory_id=%s (%r)",
+                        message,
+                        memory_id,
+                        original_memory[2],
+                    )
+                    continue
+
+                if not (msg_tokens & orig_tokens):
+                    logger.warning(
+                        "Actualización descartada por falta de solapamiento léxico: msg=%r -> memory_id=%s (%r)",
+                        message,
+                        memory_id,
+                        original_memory[2],
+                    )
+                    continue
+
+                canon_topic = self._canonical_topic(original_memory[1] or topic)
+                clean_entity = self._format_entity_name(entity)
+                clean_rel = relationship.strip()
+                clean_ctx = context.strip()
+
+                if (
+                    self._normalize_text(clean_entity) == self._normalize_text(original_memory[2])
+                    and self._normalize_text(clean_rel) == self._normalize_text(original_memory[3])
+                    and self._normalize_text(clean_ctx) == self._normalize_text(original_memory[4])
+                ):
                     continue
 
                 valid_updates.append({
                     "memory_id": memory_id,
-                    "topic": topic.strip(),
-                    "entity": entity.strip(),
-                    "relationship": relationship.strip(),
-                    "context": context.strip(),
+                    "topic": canon_topic,
+                    "entity": clean_entity,
+                    "relationship": clean_rel,
+                    "context": clean_ctx,
                     "reason": reason.strip(),
-                    "evidence": evidence.strip(),
+                    "evidence": evidence.strip() if isinstance(evidence, str) else message,
                 })
                 processed_ids.add(memory_id)
 
-            return valid_updates
+            return valid_updates or self._fallback_vehicle_replacement(message, memories)
 
         except Exception as error:
             logger.warning("Error al detectar correcciones contextuales: %s", error)
-            return []
+            return self._fallback_vehicle_replacement(message, memories)
 
-    # Detectar expresiones de finalización
     def _is_completion_message(self, message):
         phrases = (
             "terminamos", "ya terminamos", "hemos terminado", "he terminado",
@@ -475,11 +1034,10 @@ Si no hay corrección explícita, devuelve [].
         )
         return any(phrase in message for phrase in phrases)
 
-    # Interpretar avances y tareas terminadas
     def _process_completed_task(self, message):
         projects = self.memory.get_projects()
         if not projects:
-            return "No tengo proyectos registrados."
+            return "Sin proyectos registrados."
 
         project_information = []
         for project in projects:
@@ -507,32 +1065,26 @@ Si no hay corrección explícita, devuelve [].
         {json.dumps(project_information, ensure_ascii=False)}
 
         Responde EXCLUSIVAMENTE con JSON usando una de estas acciones:
-        - complete_task: {{"action": "complete_task", "project": "...", "task": "...", "work": null}}
-        - progress: {{"action": "progress", "project": "...", "task": null, "work": "..."}}
-        - uncertain: {{"action": "uncertain", "project": null, "task": null, "work": null}}
+- complete_task: {{"action": "complete_task", "project": "...", "task": "...", "work": null}}
+- progress: {{"action": "progress", "project": "...", "task": null, "work": "..."}}
+- uncertain: {{"action": "uncertain", "project": null, "task": null, "work": null}}
         """
 
         try:
             result = _strip_think_blocks(
                 self.brain.reply(prompt, history=[], memories=[])
             )
-            start = result.find("{")
-            end = result.rfind("}")
-            if start == -1 or end == -1:
-                return "No pude interpretar el avance con seguridad."
-            data = json.loads(result[start : end + 1])
+            data = _extract_json_object(result)
+            if not data:
+                return "Lectura ambigua; sin cambios en el historial."
         except (ValueError, TypeError, json.JSONDecodeError):
-            return "No pude interpretar correctamente la respuesta."
+            return "Clasificación inválida; memoria sin cambios."
 
         action = data.get("action")
         project_name = data.get("project")
 
         if action == "uncertain":
-            return (
-                "No pude identificar con suficiente seguridad "
-                "el proyecto o el trabajo terminado.\n\n"
-                "¿Puedes darme un poco más de contexto?"
-            )
+            return "Falta contexto para asociar el cierre. Indica proyecto y tarea."
 
         project = next(
             (
@@ -542,15 +1094,12 @@ Si no hay corrección explícita, devuelve [].
             None,
         )
         if not project:
-            return (
-                "No pude identificar el proyecto correctamente. "
-                "No he modificado tu memoria."
-            )
+            return "Proyecto no identificado; memoria sin cambios."
 
         if action == "complete_task":
             completed_task = data.get("task")
             if not completed_task:
-                return "No pude identificar la tarea que posiblemente terminaste."
+                return "No logré aislar la tarea cerrada; memoria sin cambios."
 
             pending_parts = [
                 part.strip()
@@ -567,9 +1116,8 @@ Si no hay corrección explícita, devuelve [].
             )
             if not matching_task:
                 return (
-                    "La tarea identificada no coincide exactamente "
-                    "con una tarea pendiente.\n\n"
-                    "No he modificado tu memoria."
+                    f"Sin coincidencia exacta en pendientes de {project[1]}. "
+                    "Memoria sin cambios."
                 )
 
             self.pending_action = {
@@ -579,54 +1127,38 @@ Si no hay corrección explícita, devuelve [].
                 "task": matching_task,
             }
             return (
-                f"He identificado que posiblemente terminaste "
-                f"una tarea del proyecto {project[1]}:\n\n"
-                f"**{matching_task}**\n\n"
-                "¿Confirmas que está completamente terminada?\n\n"
-                "Responde 'sí' para completar la tarea "
-                "o 'no' para conservarla pendiente."
+                f"Cierre preliminar en {project[1]}: {matching_task}. "
+                "Confirma con 'sí' para marcarla o 'no' para mantenerla."
             )
 
         if action == "progress":
             work = data.get("work")
             if not work or not isinstance(work, str):
-                return "No pude identificar el avance específico."
+                return "No pude aislar el avance; memoria sin cambios."
 
             normalized_message = self._normalize_text(message)
             normalized_work = self._normalize_text(work)
             if not normalized_work or normalized_work not in normalized_message:
-                return (
-                    "No pude verificar que el avance identificado "
-                    "corresponda a lo que mencionaste. "
-                    "No he modificado tu memoria."
-                )
+                return "El avance no coincide con el texto original; memoria sin cambios."
 
             description = f"Avance realizado: {work.strip()}"
             existing_history = self.memory.get_project_history(project[0], limit=100)
             normalized_description = self._normalize_text(description)
 
             if any(self._normalize_text(item[2]) == normalized_description for item in existing_history):
-                return (
-                    f"El avance '{work}' ya aparece en el historial "
-                    f"del proyecto {project[1]}.\n\n"
-                    "No he creado un registro duplicado."
-                )
+                return f"Duplicado omitido: '{work}' ya consta en {project[1]}."
 
             registered = self.memory.add_project_history(project[0], description)
             if not registered:
-                return "No pude registrar el avance en la memoria."
+                return "Fallo al escribir el avance en SQLite."
 
             return (
-                f"He registrado un nuevo avance en el proyecto {project[1]}.\n\n"
-                f"Avance registrado: {work.strip()}\n\n"
-                "He conservado las tareas generales pendientes, "
-                "porque este avance no significa necesariamente "
-                "que estén terminadas."
+                f"Anotado en {project[1]}: {work.strip()}. "
+                "Pendientes generales conservados."
             )
 
-        return "No pude determinar qué operación debía realizar."
+        return "Acción no reconocida; memoria sin cambios."
 
-    # Normalizar texto para comparar
     def _normalize_text(self, text):
         text = unicodedata.normalize("NFD", (text or "").lower())
         text = "".join(
@@ -635,13 +1167,12 @@ Si no hay corrección explícita, devuelve [].
         )
         return " ".join(text.split())
 
-    # Mostrar todos los proyectos
     def _list_projects(self):
         projects = self.memory.get_projects()
         if not projects:
-            return "Todavía no tengo proyectos registrados."
+            return "Sin proyectos registrados."
 
-        response = "Estos son los proyectos que tengo registrados:\n"
+        response = "Proyectos activos:\n"
         for project in projects:
             response += (
                 f"\nID: {project[0]}"
@@ -655,11 +1186,10 @@ Si no hay corrección explícita, devuelve [].
             )
         return response
 
-    # Buscar un proyecto por su nombre
     def _search_project(self, message):
         projects = self.memory.get_projects()
         if not projects:
-            return "Todavía no tengo proyectos registrados."
+            return "Sin proyectos registrados."
 
         message_lower = message.lower()
         selected_project = next(
@@ -667,11 +1197,11 @@ Si no hay corrección explícita, devuelve [].
             None,
         )
         if not selected_project:
-            return "No pude identificar el proyecto. Indícame su nombre."
+            return "Proyecto no identificado; especifica el nombre."
 
         project = selected_project
         return (
-            f"Información del proyecto: {project[1]}\n"
+            f"Ficha de {project[1]}:\n"
             f"\nObjetivo: {project[2]}"
             f"\nTecnologías: {project[3]}"
             f"\nDecisiones: {project[4]}"
@@ -680,13 +1210,12 @@ Si no hay corrección explícita, devuelve [].
             f"\nEstado: {project[7]}"
         )
 
-    # Mostrar tareas pendientes de todos los proyectos
     def _show_pending_tasks(self):
         projects = self.memory.get_projects()
         if not projects:
-            return "No tengo proyectos registrados."
+            return "Sin proyectos registrados."
 
-        response = "Estas son las tareas pendientes:\n"
+        response = "Pendientes registrados:\n"
         found_tasks = False
         for project in projects:
             if (project[6] or "").strip():
@@ -694,14 +1223,13 @@ Si no hay corrección explícita, devuelve [].
                 response += f"\nProyecto: {project[1]}\nPendientes: {project[6]}\n"
 
         if not found_tasks:
-            return "No hay tareas pendientes registradas."
+            return "Sin tareas pendientes."
         return response
 
-    # Consultar el historial real de avances de un proyecto
     def _show_project_history(self, message):
         projects = self.memory.get_projects()
         if not projects:
-            return "Todavía no tengo proyectos registrados."
+            return "Sin proyectos registrados."
 
         message_lower = self._normalize_text(message)
         selected_project = next(
@@ -715,16 +1243,13 @@ Si no hay corrección explícita, devuelve [].
             if len(projects) == 1:
                 selected_project = projects[0]
             else:
-                return "¿De qué proyecto quieres consultar el historial de avances?"
+                return "Hay más de un proyecto; indica cuál consultar."
 
         history = self.memory.get_project_history(selected_project[0], limit=50)
         if not history:
-            return (
-                f"El proyecto {selected_project[1]} "
-                "todavía no tiene avances registrados en su historial."
-            )
+            return f"{selected_project[1]} sin entradas en su historial."
 
-        response = f"Este es el historial de avances del proyecto {selected_project[1]}:\n"
+        response = f"Historial de {selected_project[1]}:\n"
         for item in reversed(history):
             description = item[2]
             completed_task = item[3]
@@ -734,7 +1259,6 @@ Si no hay corrección explícita, devuelve [].
             response += "\n"
         return response
 
-    # Buscar recuerdos permanentes y contextuales
     def _search_memories(self, message):
         words = self._normalize_text(message).split()
         ignored_words = {
@@ -757,9 +1281,9 @@ Si no hay corrección explícita, devuelve [].
         contextual_memories = self.memory.search_contextual_memories(message, limit=10)
 
         if not permanent_memories and not contextual_memories:
-            return "No encontré recuerdos relacionados con esa consulta."
+            return "Sin coincidencias en memoria."
 
-        response = "Esto es lo que encontré en mi memoria:\n"
+        response = "Registros recuperados:\n"
 
         if permanent_memories:
             response += "\nRECUERDOS IMPORTANTES:\n"

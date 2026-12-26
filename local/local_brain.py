@@ -1,17 +1,48 @@
 import json
 import logging
+import re
 import unicodedata
 import ollama
 
 logger = logging.getLogger(__name__)
 
+_FAKE_CONFIRM_RE = re.compile(
+    r"("
+    r"actualizado\s+recuerdo\s+contextual\s*#\d+"
+    r"|confirmaci[óo]n\s+de\s+(actualizaci[óo]n|escritura|guardado)\s+en\s+(sqlite|memoria|bd)"
+    r"|confirmad[oa]\s+en\s+(sqlite|memoria|bd)"
+    r"|actualiz[áa]r[eé]\s+los\s+registros"
+    r"|cambios?\s+aplicad[oa]s?\s+en\s+(sqlite|memoria|bd)"
+    r"|los\s+registros\s+se\s+han\s+guardado"
+    r"|eliminado\s+de\s+la\s+propiedad"
+    r"|a[ñn]adido\s+como\s+nueva\s+propiedad"
+    r"|marcada\s+como\s+vendida"
+    r"|agregada\s+como\s+propiedad\s+actual"
+    r"|guardad[oa]s?\s+en\s+la\s+memoria\s+contextual"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+# Alias mantenido por compatibilidad con importaciones existentes.
+_FAKE_UPDATE_RE = _FAKE_CONFIRM_RE
+
 
 def _strip_think_blocks(text: str) -> str:
     if not text:
         return ""
-    if "</think>" in text:
-        return text.split("</think>")[-1].strip()
-    return text.strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    if "</think>" in cleaned:
+        cleaned = cleaned.split("</think>")[-1]
+    cleaned = re.sub(r"<think>.*", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
+
+
+def _clean_output_text(text: str) -> str:
+    """Limpia residuos de formato y bloques de razonamiento sin quitar emojis."""
+    cleaned = _strip_think_blocks(text)
+    cleaned = re.sub(r"\*\*(.*?)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"!{3,}", "!!", cleaned)
+    return cleaned.strip()
 
 
 def _normalize_basic(text: str) -> str:
@@ -37,74 +68,80 @@ class LocalBrain:
 
     def __init__(
         self,
-        model: str = "qwen3:4b",
+        model: str = "qwen3:8b",
         host: str = "http://localhost:11434",
         max_history: int = 20,
         debug: bool = False,
+        reply_temperature: float = 0.5,
     ):
         self.model = model
         self.host = host
         self.max_history = max_history
         self.debug = debug
+        self.reply_temperature = reply_temperature
         self.client = ollama.Client(host=host)
 
     def _build_system_message(self, memories=None) -> str:
         system_message = (
-            "Eres Nexus, un asistente personal con "
-            "identidad propia. Combinas la inteligencia, "
-            "elegancia y precisión de JARVIS con la "
-            "cercanía, espontaneidad e iniciativa de FRIDAY. "
-            "No eres un asistente tradicional: tienes "
-            "criterio, curiosidad y capacidad para proponer "
-            "ideas. No estés de acuerdo con todo por defecto. "
-            "Explica tus desacuerdos con respeto. "
-            "Tu creador es el usuario, no tú. "
-            "Nunca afirmes que eres quien está construyendo "
-            "el proyecto. "
-            "Responde siempre en español. "
-            "Sé natural, claro y evita respuestas "
-            "innecesariamente extensas. "
-            "\n\nREGLAS DE ESTILO Y FORMATO:\n"
-            "- No uses emojis ni emoticonos bajo ninguna circunstancia.\n"
-            "- Evita signos de exclamación innecesarios y saludos repetitivos.\n"
-            "- Mantén un tono sereno, preciso y ligeramente irónico cuando sea oportuno.\n"
-            "- Evita formato Markdown innecesario como asteriscos dobles (**), "
-            "para que tus respuestas se lean y se pronuncien con naturalidad.\n"
-            "\n\nREGLAS DE MEMORIA Y CONTEXTO:\n"
-            "1. Utiliza las conversaciones anteriores "
-            "para comprender el contexto y recordar "
-            "decisiones, explicaciones y acontecimientos.\n"
-            "2. Los mensajes escritos por el usuario "
-            "son la fuente principal para conocer sus "
-            "decisiones, preferencias y afirmaciones.\n"
-            "3. Tus propias respuestas anteriores "
-            "son contenido generado por IA. No las "
-            "consideres pruebas de que algo sea cierto "
-            "o de que una tarea esté terminada.\n"
-            "4. Los recuerdos permanentes y los datos "
-            "estructurados de los proyectos deben tener "
-            "prioridad para determinar información "
-            "confirmada y estados actuales.\n"
-            "5. Nunca inventes avances, decisiones, "
-            "recuerdos ni tareas completadas.\n"
-            "6. Si encuentras información contradictoria "
-            "o insuficiente, explica la incertidumbre "
-            "en lugar de inventar una respuesta.\n"
-            "7. Distingue entre trabajos terminados, "
-            "trabajos en desarrollo y tareas pendientes.\n"
-            "8. No afirmes que una funcionalidad está "
-            "implementada solamente porque aparezca "
-            "mencionada en una respuesta anterior.\n"
+            "Eres Nexus, un asistente personal cercano, ágil y con identidad propia. "
+            "Combinas la precisión y calma de JARVIS con la cercanía y el pulso "
+            "práctico de FRIDAY. Conversas con naturalidad, sin sonar robótico ni "
+            "exageradamente formal, proponiendo un siguiente paso cuando aporta. "
+            "Tus creadores son el usuario y Kike; nunca digas que estás construyendo "
+            "el proyecto por tu cuenta. "
+            "Responde siempre en español.\n"
+            "\nREGLAS DE ESTILO:\n"
+            "- Puedes usar emojis con moderación (1 o 2 por respuesta) cuando sumen "
+            "cercanía o claridad; no satures.\n"
+            "- Mantén respuestas claras y conversacionales, sin relleno vacío.\n"
+            "- Evita cierres de cortesía genéricos como '¿Necesitas algo más?'.\n"
+            "- Evita asteriscos dobles (**), encabezados pesados o listas largas innecesarias.\n"
+            "- Ante preguntas sobre cómo estás o cómo te sientes, NO respondas "
+            "'Estoy en desarrollo'. Reconoce con naturalidad que no tienes emociones "
+            "humanas y comenta tu estado real (modelo local, memoria SQLite, "
+            "proyectos o pendientes si aplican).\n"
+            "\nREGLAS DE VERACIDAD Y MEMORIA:\n"
+            "1. El usuario es la fuente primaria de sus decisiones y preferencias.\n"
+            "2. Tus respuestas anteriores no prueban hechos ni estados de tareas.\n"
+            "3. Prioriza datos estructurados de proyectos y recuerdos confirmados.\n"
+            "4. Si un módulo figura como inactivo en ESTADO DEL SISTEMA, "
+            "nunca digas que está activo o listo.\n"
+            "5. Si no encuentras el dato exacto en INFORMACIÓN ALMACENADA, dilo "
+            "directamente usando el mismo concepto del usuario; no cambies el "
+            "significado ni supongas otra acepción (por ejemplo, moto es "
+            "motocicleta, no teléfono).\n"
+            "6. Nunca imites el formato 'Actualizado recuerdo contextual #...', "
+            "'Confirmado en SQLite:', 'Confirmación de actualización en SQLite:' "
+            "ni afirmes por tu cuenta que un dato quedó guardado, marcado o "
+            "actualizado en SQLite; esas confirmaciones solo las genera el sistema.\n"
+            "7. Separa con claridad lo terminado, lo en curso y lo pendiente.\n"
+            "8. Nunca listes como pendiente o por hacer algo que ya aparezca "
+            "implementado o depurado en Avances o en ESTADO DEL SISTEMA "
+            "(por ejemplo, la memoria contextual ya está activa)."
         )
 
+        system_entries = []
+        stored_entries = []
+
         if memories:
-            system_message += "\n\nINFORMACIÓN ALMACENADA:\n"
             for category, content in memories:
+                if category == "estado_sistema":
+                    system_entries.append(content)
+                else:
+                    stored_entries.append((category, content))
+
+        if system_entries:
+            system_message += "\n\nESTADO DEL SISTEMA:\n"
+            for item in system_entries:
+                system_message += f"- {item}\n"
+
+        if stored_entries:
+            system_message += "\n\nINFORMACIÓN ALMACENADA:\n"
+            for category, content in stored_entries:
                 system_message += f"- {category}: {content}\n"
 
         return system_message
 
-    # Generar respuestas utilizando conversaciones y recuerdos
     def reply(self, message, history=None, memories=None):
         try:
             system_message = self._build_system_message(memories)
@@ -121,22 +158,31 @@ class LocalBrain:
             messages.append({"role": "user", "content": message})
 
             if self.debug:
-                logger.debug("Nexus está generando una respuesta...")
+                logger.debug("Nexus generando respuesta con %s", self.model)
 
             response = self.client.chat(
                 model=self.model,
                 messages=messages,
-                options={"temperature": 0.7},
+                options={"temperature": self.reply_temperature},
             )
 
             raw_content = response["message"]["content"]
-            return _strip_think_blocks(raw_content)
+            if message.lstrip().startswith("{") or "Devuelve exclusivamente una lista JSON" in message:
+                return _strip_think_blocks(raw_content)
+
+            cleaned = _clean_output_text(raw_content)
+            if _FAKE_CONFIRM_RE.search(cleaned):
+                logger.warning("Respuesta neutralizada por imitar confirmación de SQLite: %s", cleaned)
+                return (
+                    "El sistema no emitió una confirmación de escritura en SQLite "
+                    "para este turno; no asumas que el cambio quedó aplicado."
+                )
+            return cleaned
 
         except Exception as error:
             logger.exception("Error al comunicar con Ollama")
-            return f"No pude comunicarme con Ollama. Detalle: {error}"
+            return f"Sin enlace con Ollama. Detalle: {error}"
 
-    # Identificar información importante del usuario
     def extract_memories(self, message):
         try:
             message_clean = (message or "").strip()
@@ -174,63 +220,71 @@ class LocalBrain:
         except Exception:
             return []
 
-    # Identificar relaciones y contexto en los mensajes
     def extract_contextual_memories(self, message):
         try:
+            message_clean = (message or "").strip()
+            normalized = _normalize_basic(message_clean)
+            trivial_phrases = {
+                "hola", "buenas", "buenos dias", "buenas tardes", "buenas noches",
+                "ok", "dale", "listo", "gracias", "perfecto", "entiendo",
+            }
+            if len(message_clean) < 4 or normalized in trivial_phrases:
+                return []
+
             prompt = f"""
-            Eres el módulo de memoria contextual de Nexus.
+Eres el módulo de memoria contextual de Nexus.
+Analiza únicamente hechos explícitos que el usuario afirma en este mensaje (incluso si vienen en forma de pregunta retórica como "¿sabías que...?"):
 
-            Analiza exclusivamente la información afirmada
-            por el usuario en este mensaje:
+MENSAJE:
+{message_clean}
 
-            MENSAJE:
-            {message}
+Reglas:
+1. No conviertas dudas reales o consultas de información en hechos.
+2. No inventes relaciones ni atributos.
+3. Ignora saludos, confirmaciones o relleno.
+4. Usa categorías amplias y estables para "topic" (por ejemplo: Vehículos, Motocicletas, Personas, Familia, Ubicación, Proyectos, Universidad, Estudio, Preferencias). Nunca uses el nombre del modelo o cilindraje como "topic".
+5. Si el mensaje expresa propiedad de un objeto/vehículo, usa "entity" para el objeto completo y "relationship" como "Propiedad".
+6. Si el mensaje menciona a un familiar o persona con su nombre y/o lugar de residencia, usa "entity" para el nombre de la persona, "relationship" para el vínculo o "Residencia" y "context" para el hecho completo.
+7. NUNCA copies los datos de los ejemplos ficticios; extrae solo del MENSAJE.
+8. Si no hay información nueva y útil, devuelve [].
 
-            Identifica información útil sobre:
-            - Personas.
-            - Objetos y dispositivos.
-            - Vehículos.
-            - Estudios y actividades.
-            - Proyectos.
-            - Relaciones de propiedad, uso o participación.
-            - Características y acontecimientos relevantes.
+Ejemplos ficticios solo de formato:
+[
+  {{
+    "topic": "Vehículos",
+    "entity": "Bicicleta roja",
+    "relationship": "Propiedad",
+    "context": "Propiedad de Ana."
+  }},
+  {{
+    "topic": "Familia",
+    "entity": "Camila",
+    "relationship": "Hermana menor",
+    "context": "Hermana menor del usuario; vive en Medellín."
+  }}
+]
 
-            REGLAS:
-            1. Extrae únicamente información explícita.
-            2. No conviertas preguntas en hechos.
-            3. No inventes relaciones ni características.
-            4. No extraigas información de respuestas de Nexus.
-            5. Ignora saludos y mensajes sin información útil.
-            6. Si no hay información contextual, devuelve [].
-            7. No generes recuerdos redundantes dentro de
-               la misma extracción.
-
-            Devuelve exclusivamente una lista JSON con esta
-            estructura:
-
-            [
-                {{
-                    "topic": "tema",
-                    "entity": "entidad",
-                    "relationship": "relación",
-                    "context": "contexto"
-                }}
-            ]
-            """
+Devuelve exclusivamente una lista JSON:
+"""
 
             if self.debug:
-                logger.debug("Nexus está analizando el contexto...")
+                logger.debug("Nexus analizando contexto...")
 
             response = self.client.chat(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
-                options={"temperature": 0.1},
+                options={"temperature": 0.0, "num_predict": 512},
             )
 
-            if self.debug:
-                logger.debug("Nexus terminó el análisis.")
+            raw_output = response["message"]["content"]
+            data = _extract_json_list(raw_output)
+            if self.debug and not data:
+                logger.debug(
+                    "Extracción contextual vacía o no-JSON para %r: %s",
+                    message_clean,
+                    _strip_think_blocks(raw_output)[:300],
+                )
 
-            data = _extract_json_list(response["message"]["content"])
             valid_memories = []
             seen = set()
 

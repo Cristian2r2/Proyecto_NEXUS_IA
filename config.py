@@ -47,7 +47,7 @@ class Settings:
             ai_provider=os.getenv("AI_PROVIDER", "local").strip().lower() or "local",
             openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
             openai_model=os.getenv("OPENAI_MODEL", "").strip(),
-            ollama_model=os.getenv("OLLAMA_MODEL", "qwen3:4b").strip() or "qwen3:4b",
+            ollama_model=os.getenv("OLLAMA_MODEL", "qwen3:8b").strip() or "qwen3:8b",
             ollama_host=os.getenv("OLLAMA_HOST", "http://localhost:11434").strip(),
             max_history=max_history,
             database_path=os.getenv("DATABASE_PATH", "data/memory.db").strip(),

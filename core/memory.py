@@ -6,6 +6,13 @@ from pathlib import Path
 
 class Memory:
 
+    CONCEPT_GROUPS = {
+        "vehiculo": {"vehiculo", "vehiculos", "moto", "motos", "motocicleta", "motocicletas", "hero", "hunk"},
+        "estudio": {"estudio", "estudios", "carrera", "universidad", "camacho", "ingenieria", "electronica"},
+        "persona": {"persona", "personas", "colaborador", "creador", "creadores", "amigo", "pareja"},
+        "proyecto": {"proyecto", "proyectos", "nexus", "ia", "asistente"},
+    }
+
     # Normalizar texto para facilitar las búsquedas
     def _normalize_text(self, text):
         text = unicodedata.normalize("NFD", (text or "").lower())
@@ -16,6 +23,14 @@ class Memory:
         )
         text = re.sub(r"[^\w\s]", " ", text)
         return " ".join(text.split())
+
+    def _expand_concepts(self, words):
+        expanded = set(words)
+        for word in list(words):
+            for group_words in self.CONCEPT_GROUPS.values():
+                if word in group_words:
+                    expanded.update(group_words)
+        return expanded
 
     def _escape_like(self, text):
         return (
@@ -330,6 +345,7 @@ class Memory:
             normalized_topic = self._normalize_text(topic)
             normalized_entity = self._normalize_text(entity)
             normalized_relationship = self._normalize_text(relationship)
+            normalized_new_context = self._normalize_text(context)
 
             cursor = self.connection.execute("""
                 SELECT id, topic, entity, relationship, context
@@ -337,37 +353,39 @@ class Memory:
             """)
 
             for memory_id, saved_topic, saved_entity, saved_relationship, saved_context in cursor.fetchall():
-                same_relation = (
-                    self._normalize_text(saved_topic) == normalized_topic
+                same_entity_and_topic = (
+                    normalized_entity
                     and self._normalize_text(saved_entity) == normalized_entity
+                    and self._normalize_text(saved_topic) == normalized_topic
+                )
+                same_relation = (
+                    same_entity_and_topic
                     and self._normalize_text(saved_relationship) == normalized_relationship
                 )
-                if not same_relation:
-                    continue
 
                 normalized_old_context = self._normalize_text(saved_context)
-                normalized_new_context = self._normalize_text(context)
 
-                if normalized_old_context == normalized_new_context:
+                # Evita duplicados exactos o subconjuntos en la misma entidad y tema
+                if same_entity_and_topic and normalized_old_context == normalized_new_context:
                     return False
 
-                old_words = set(normalized_old_context.split())
-                new_words = set(normalized_new_context.split())
-                if not (new_words - old_words):
-                    return False
+                if same_relation:
+                    old_words = set(normalized_old_context.split())
+                    new_words = set(normalized_new_context.split())
+                    if not (new_words - old_words):
+                        return False
 
-                combined_context = f"{saved_context.rstrip('.')}. {context}"
-
-                self.connection.execute(
-                    """
-                    UPDATE contextual_memories
-                    SET context = ?, source_id = COALESCE(?, source_id)
-                    WHERE id = ?
-                    """,
-                    (combined_context, source_id, memory_id),
-                )
-                self.connection.commit()
-                return True
+                    combined_context = f"{saved_context.rstrip('.')}. {context}"
+                    self.connection.execute(
+                        """
+                        UPDATE contextual_memories
+                        SET context = ?, source_id = COALESCE(?, source_id)
+                        WHERE id = ?
+                        """,
+                        (combined_context, source_id, memory_id),
+                    )
+                    self.connection.commit()
+                    return True
 
             self.connection.execute(
                 """
@@ -402,7 +420,7 @@ class Memory:
         except sqlite3.Error:
             return []
 
-    # Buscar recuerdos contextuales
+    # Buscar recuerdos contextuales con expansión conceptual ligera
     def search_contextual_memories(self, query, limit=10):
         try:
             normalized_query = self._normalize_text(query)
@@ -413,13 +431,16 @@ class Memory:
                 "una", "uno", "las", "los", "del",
                 "de", "mi", "me", "recuerdas",
                 "conoces", "dime", "cual", "cuales",
+                "tiene", "tengo", "tenemos",
             }
-            query_words = {
+            raw_words = {
                 word for word in normalized_query.split()
                 if len(word) >= 3 and word not in ignored_words
             }
-            if not query_words:
+            if not raw_words:
                 return []
+
+            expanded_words = self._expand_concepts(raw_words)
 
             cursor = self.connection.execute("""
                 SELECT
@@ -437,11 +458,17 @@ class Memory:
                     memory[4] or "",
                 ])
                 memory_words = set(self._normalize_text(memory_text).split())
-                matching_words = query_words.intersection(memory_words)
-                if not matching_words:
+                memory_expanded = self._expand_concepts(memory_words)
+
+                direct_matches = raw_words.intersection(memory_words)
+                concept_matches = expanded_words.intersection(memory_expanded)
+                if not direct_matches and not concept_matches:
                     continue
 
-                score = len(matching_words) / len(query_words)
+                score = (
+                    (len(direct_matches) * 1.0) + (len(concept_matches) * 0.35)
+                ) / len(raw_words)
+
                 if score >= 0.3:
                     results.append({
                         "id": memory[0],
