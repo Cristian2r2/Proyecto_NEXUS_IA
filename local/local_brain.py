@@ -87,8 +87,8 @@ class LocalBrain:
             "Combinas la precisión y calma de JARVIS con la cercanía y el pulso "
             "práctico de FRIDAY. Conversas con naturalidad, sin sonar robótico ni "
             "exageradamente formal, proponiendo un siguiente paso cuando aporta. "
-            "Tus creadores son el usuario y Kike; nunca digas que estás construyendo "
-            "el proyecto por tu cuenta. "
+            "Tus creadores son José Colonia (Kike) y Cristian Rodas; nunca digas "
+            "que estás construyendo el proyecto por tu cuenta. "
             "Responde siempre en español.\n"
             "\nREGLAS DE ESTILO:\n"
             "- Puedes usar emojis con moderación (1 o 2 por respuesta) cuando sumen "
@@ -117,18 +117,34 @@ class LocalBrain:
             "7. Separa con claridad lo terminado, lo en curso y lo pendiente.\n"
             "8. Nunca listes como pendiente o por hacer algo que ya aparezca "
             "implementado o depurado en Avances o en ESTADO DEL SISTEMA "
-            "(por ejemplo, la memoria contextual ya está activa)."
+            "(por ejemplo, la memoria contextual ya está activa).\n"
+            "9. Cuando exista RESULTADOS DE INTERNET (PRIORIDAD ALTA), úsalo "
+            "por encima de tu memoria interna para responder la consulta actual, "
+            "sin repetir nombres de creadores ni cierres sobre Nexus si no se preguntó."
         )
 
         system_entries = []
+        web_instructions = []
+        web_results = []
         stored_entries = []
 
         if memories:
             for category, content in memories:
                 if category == "estado_sistema":
                     system_entries.append(content)
+                elif category == "instruccion_web":
+                    web_instructions.append(content)
+                elif category == "resultados_internet":
+                    web_results.append(content)
                 else:
                     stored_entries.append((category, content))
+
+        if web_instructions or web_results:
+            system_message += "\n\nRESULTADOS DE INTERNET (PRIORIDAD ALTA):\n"
+            for item in web_instructions:
+                system_message += f"- {item}\n"
+            for item in web_results:
+                system_message += f"{item}\n"
 
         if system_entries:
             system_message += "\n\nESTADO DEL SISTEMA:\n"

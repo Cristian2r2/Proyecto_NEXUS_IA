@@ -5,6 +5,7 @@ import unicodedata
 
 from config import Settings
 from core.memory import Memory
+from core.web_search import WebSearcher
 from local.local_brain import (
     LocalBrain,
     _FAKE_CONFIRM_RE,
@@ -69,7 +70,7 @@ _VEHICLE_RETURN_RE = re.compile(
 
 
 def _extract_json_object(text: str) -> dict:
-    cleaned = _strip_think_blocks(text)
+    cleaned = re.sub(r"```(?:json)?|```", "", _strip_think_blocks(text)).strip()
     decoder = json.JSONDecoder()
     for i, ch in enumerate(cleaned):
         if ch == "{":
@@ -93,27 +94,29 @@ class PersonalAssistant:
             debug=self.settings.debug,
         )
         self.memory = Memory(database_path=self.settings.database_path)
+        self.web_searcher = WebSearcher(default_max_results=4, region="co-es")
         self.pending_action = None
 
     def close(self):
         if hasattr(self, "memory") and self.memory:
             self.memory.close()
 
-    def _system_state_entry(self) -> tuple[str, str]:
+    def _system_state_entry(self, web_search_active: bool = False) -> tuple[str, str]:
         """Inventario real del sistema para anclar respuestas y evitar contradicciones."""
         memories = self.memory.get_memories_with_ids()
         projects = self.memory.get_projects()
         pending_type = self.pending_action["type"] if self.pending_action else "ninguna"
         pending_projects = [p[1] for p in projects if (p[6] or "").strip()]
         pending_label = ", ".join(pending_projects[:3]) if pending_projects else "ninguno"
+        web_status = "activa (consulta puntual)" if web_search_active else "disponible bajo demanda"
 
         summary = (
             f"Motor: ollama:{self.settings.ollama_model}. "
             f"Persistencia: sqlite ({len(memories)} recuerdos, {len(projects)} proyectos). "
             f"Acción pendiente: {pending_type}. "
             f"Proyectos con pendientes: {pending_label}. "
-            "Módulos activos: local_brain, memory, confirmaciones. "
-            "Módulos inactivos: web_search, voz, ui, mysql. "
+            f"Módulos activos: local_brain, memory, confirmaciones, web_search ({web_status}). "
+            "Módulos inactivos: voz, ui, mysql. "
             "Memoria contextual: ya implementada y activa; no la marques como pendiente. "
             "Regla: no declares capacidades fuera de este inventario."
         )
@@ -138,10 +141,81 @@ class PersonalAssistant:
         return (
             f"Núcleo local activo con {self.settings.ollama_model} y SQLite "
             f"({len(memories)} recuerdos, {len(projects)} proyectos). "
-            "Activos: memoria, cerebro local, confirmaciones. "
-            "Inactivos: búsqueda web, voz, interfaz gráfica, MySQL. "
+            "Activos: memoria, cerebro local, confirmaciones, búsqueda web autónoma. "
+            "Inactivos: voz, interfaz gráfica, MySQL. "
             f"Acción pendiente: {pending}."
         )
+
+    def _decide_web_search(self, message: str, history: list) -> str | None:
+        """Deja que el propio LLM decida si buscar en internet y redacte la consulta limpia."""
+        recent_context = [
+            {"role": role, "content": content[:160]}
+            for role, content in history[-2:]
+        ]
+        prompt = f"""
+Responde ÚNICAMENTE con un objeto JSON válido (sin markdown, sin explicaciones).
+Decide si MENSAJE necesita internet (noticias, ganadores, campeones, resultados, precios, clima, eventos recientes).
+NO busques si es saludo, charla, creadores de Nexus, proyectos locales o memoria personal.
+
+Formato exacto:
+{{"search": true, "query": "consulta corta"}}
+o
+{{"search": false, "query": ""}}
+
+HISTORIAL: {json.dumps(recent_context, ensure_ascii=False)}
+MENSAJE: {message}
+"""
+        try:
+            chat_kwargs = {
+                "model": self.settings.ollama_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "format": "json",
+                "options": {"temperature": 0.0, "num_predict": 256},
+            }
+            try:
+                response = self.brain.client.chat(think=False, **chat_kwargs)
+            except TypeError:
+                chat_kwargs.pop("format", None)
+                response = self.brain.client.chat(**chat_kwargs)
+
+            msg_obj = response.get("message", {}) if isinstance(response, dict) else {}
+            raw = msg_obj.get("content") or ""
+            data = _extract_json_object(raw)
+
+            should_search = data.get("search") if "search" in data else data.get("buscar")
+            query = (data.get("query") or "").strip()
+
+            logger.info(
+                "Web decider -> search=%s query=%r raw=%r",
+                should_search,
+                query,
+                _strip_think_blocks(raw)[:160],
+            )
+
+            if isinstance(should_search, str):
+                should_search = should_search.strip().lower() in ("true", "1", "si", "sí")
+
+            if should_search is True and query:
+                return query
+            if should_search is False:
+                return None
+
+            norm = self._normalize_text(message)
+            external_markers = (
+                "campeon", "mundial", "ganador", "gano", "resultado",
+                "partido", "final", "precio", "dolar", "clima", "noticia",
+            )
+            if any(m in norm for m in external_markers):
+                fallback_query = re.sub(
+                    r"^(?:dime|por ahora no|no,?\s*)?(?:quien|cual|que)\s+(?:fue|es|gano|ganó)\s+(?:el|la|los|las)?\s*",
+                    "",
+                    norm,
+                ).strip(" ?¿!.")
+                return fallback_query or norm
+            return None
+        except Exception as error:
+            logger.warning("Error al decidir búsqueda web: %s", error)
+            return None
 
     def _canonical_topic(self, topic: str) -> str:
         cleaned = (topic or "").strip()
@@ -307,8 +381,9 @@ Responde EXCLUSIVAMENTE con JSON:
         return cleaned or "Respuesta previa sin confirmación de memoria."
 
     def _build_merged_history(self, message_clean: str) -> list:
-        recent = self.memory.get_recent(limit=self.settings.max_history)
-        relevant = self.memory.search_conversations(message_clean, limit=6)
+        recent_limit = min(self.settings.max_history, 6)
+        recent = self.memory.get_recent(limit=recent_limit)
+        relevant = self.memory.search_conversations(message_clean, limit=4)
 
         merged = []
         seen = set()
@@ -328,7 +403,7 @@ Responde EXCLUSIVAMENTE con JSON:
                 seen.add(key)
                 merged.append((role, content))
 
-        return merged[-self.settings.max_history :]
+        return merged[-recent_limit:]
 
     def chat(self, message):
         message_clean = (message or "").strip()
@@ -572,47 +647,67 @@ Responde EXCLUSIVAMENTE con JSON:
             except Exception as error:
                 logger.warning("Error al guardar recuerdos contextuales: %s", error)
 
-        memories = [self._system_state_entry()]
+        web_search_active = False
+        web_context_block = ""
+        if intent == "chat":
+            web_query = self._decide_web_search(message_clean, history)
+            if web_query:
+                web_search_active = True
+                web_context_block = self.web_searcher.build_context_block(web_query)
+
+        memories = [self._system_state_entry(web_search_active=web_search_active)]
         if update_miss_note:
             memories.append(("estado_sistema", update_miss_note))
-        memories.extend(self.memory.get_memories()[:14])
-
-        projects = self.memory.get_projects()
-        for project in projects[:5]:
-            memories.append((
-                "proyecto",
-                (
-                    f"Nombre: {project[1]}. "
-                    f"Objetivo: {project[2]}. "
-                    f"Tecnologías: {project[3]}. "
-                    f"Decisiones: {project[4]}. "
-                    f"Avances: {project[5]}. "
-                    f"Pendientes: {project[6]}. "
-                    f"Estado: {project[7]}."
-                ),
+        if web_context_block:
+            memories.insert(0, (
+                "instruccion_web",
+                "PRIORIDAD: Responde la pregunta externa usando EXCLUSIVAMENTE [RESULTADOS DE INTERNET]. "
+                "No repitas nombres de creadores ni cierres sobre Nexus si no se preguntó por ellos. "
+                "Cita solo URLs https:// presentes en los resultados.",
             ))
+            memories.insert(1, ("resultados_internet", web_context_block.strip()))
+            prompt_history = []
+        else:
+            memories.extend(self.memory.get_memories()[:14])
+            prompt_history = history
 
-        try:
-            contextual_memories = self.memory.search_contextual_memories(
-                message_clean,
-                limit=8,
-            )
-            for contextual_memory in contextual_memories:
+        if not web_context_block:
+            projects = self.memory.get_projects()
+            for project in projects[:5]:
                 memories.append((
-                    "memoria contextual",
+                    "proyecto",
                     (
-                        f"Tema: {contextual_memory['topic']}. "
-                        f"Entidad: {contextual_memory['entity']}. "
-                        f"Relación: {contextual_memory['relationship']}. "
-                        f"Contexto: {contextual_memory['context']}."
+                        f"Nombre: {project[1]}. "
+                        f"Objetivo: {project[2]}. "
+                        f"Tecnologías: {project[3]}. "
+                        f"Decisiones: {project[4]}. "
+                        f"Avances: {project[5]}. "
+                        f"Pendientes: {project[6]}. "
+                        f"Estado: {project[7]}."
                     ),
                 ))
-        except Exception as error:
-            logger.warning("No se pudieron recuperar recuerdos contextuales: %s", error)
+
+            try:
+                contextual_memories = self.memory.search_contextual_memories(
+                    message_clean,
+                    limit=8,
+                )
+                for contextual_memory in contextual_memories:
+                    memories.append((
+                        "memoria contextual",
+                        (
+                            f"Tema: {contextual_memory['topic']}. "
+                            f"Entidad: {contextual_memory['entity']}. "
+                            f"Relación: {contextual_memory['relationship']}. "
+                            f"Contexto: {contextual_memory['context']}."
+                        ),
+                    ))
+            except Exception as error:
+                logger.warning("No se pudieron recuperar recuerdos contextuales: %s", error)
 
         response = self.brain.reply(
             message_clean,
-            history=history,
+            history=prompt_history,
             memories=memories,
         )
         response_norm = self._normalize_text(response or "")
@@ -918,13 +1013,8 @@ NUNCA copies el ejemplo ficticio. Si no hay corrección explícita sobre un regi
                 )
                 return self._fallback_vehicle_replacement(message, memories)
 
-            if self.settings.debug or self.brain.debug:
-                logger.debug("Respuesta corrección contextual: %s", result)
-
             data = _extract_json_list(result)
             if not isinstance(data, list) or not data:
-                if self.settings.debug or self.brain.debug:
-                    logger.debug("Corrección contextual vacía para mensaje: %r", message)
                 return self._fallback_vehicle_replacement(message, memories)
 
             existing_ids = {memory[0] for memory in memories}
@@ -978,21 +1068,9 @@ NUNCA copies el ejemplo ficticio. Si no hay corrección explícita sobre un regi
                 orig_has_vehicle = bool(orig_tokens & vehicle_words)
 
                 if msg_has_vehicle and not orig_has_vehicle:
-                    logger.warning(
-                        "Actualización descartada por cruce de dominio: msg=%r -> memory_id=%s (%r)",
-                        message,
-                        memory_id,
-                        original_memory[2],
-                    )
                     continue
 
                 if not (msg_tokens & orig_tokens):
-                    logger.warning(
-                        "Actualización descartada por falta de solapamiento léxico: msg=%r -> memory_id=%s (%r)",
-                        message,
-                        memory_id,
-                        original_memory[2],
-                    )
                     continue
 
                 canon_topic = self._canonical_topic(original_memory[1] or topic)
