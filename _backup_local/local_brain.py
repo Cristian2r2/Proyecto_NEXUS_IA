@@ -6,6 +6,26 @@ import ollama
 
 logger = logging.getLogger(__name__)
 
+_FAKE_CONFIRM_RE = re.compile(
+    r"("
+    r"actualizado\s+recuerdo\s+contextual\s*#\d+"
+    r"|confirmaci[óo]n\s+de\s+(actualizaci[óo]n|escritura|guardado)\s+en\s+(sqlite|memoria|bd)"
+    r"|confirmad[oa]\s+en\s+(sqlite|memoria|bd)"
+    r"|actualiz[áa]r[eé]\s+los\s+registros"
+    r"|cambios?\s+aplicad[oa]s?\s+en\s+(sqlite|memoria|bd)"
+    r"|los\s+registros\s+se\s+han\s+guardado"
+    r"|eliminado\s+de\s+la\s+propiedad"
+    r"|a[ñn]adido\s+como\s+nueva\s+propiedad"
+    r"|marcada\s+como\s+vendida"
+    r"|agregada\s+como\s+propiedad\s+actual"
+    r"|guardad[oa]s?\s+en\s+la\s+memoria\s+contextual"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+# Alias mantenido por compatibilidad con importaciones existentes.
+_FAKE_UPDATE_RE = _FAKE_CONFIRM_RE
+
 
 def _strip_think_blocks(text: str) -> str:
     if not text:
@@ -53,12 +73,14 @@ class LocalBrain:
         max_history: int = 20,
         debug: bool = False,
         reply_temperature: float = 0.5,
+        repeat_penalty: float = 1.15,
     ):
         self.model = model
         self.host = host
         self.max_history = max_history
         self.debug = debug
         self.reply_temperature = reply_temperature
+        self.repeat_penalty = repeat_penalty
         self.client = ollama.Client(host=host)
 
     def _build_system_message(self, memories=None) -> str:
@@ -76,6 +98,8 @@ class LocalBrain:
             "- Mantén respuestas claras y conversacionales, sin relleno vacío.\n"
             "- Evita cierres de cortesía genéricos como '¿Necesitas algo más?'.\n"
             "- Evita asteriscos dobles (**), encabezados pesados o listas largas innecesarias.\n"
+            "- Responde siempre al último mensaje del usuario; NO repitas ni recicles "
+            "respuestas anteriores si el usuario cambió de tema o dio una aclaración.\n"
             "- Ante preguntas sobre cómo estás o cómo te sientes, NO respondas "
             "'Estoy en desarrollo'. Reconoce con naturalidad que no tienes emociones "
             "humanas y comenta tu estado real (modelo local, memoria SQLite, "
@@ -90,9 +114,10 @@ class LocalBrain:
             "directamente usando el mismo concepto del usuario; no cambies el "
             "significado ni supongas otra acepción (por ejemplo, moto es "
             "motocicleta, no teléfono).\n"
-            "6. Nunca imites el formato 'Actualizado recuerdo contextual #...' ni "
-            "afirmes por tu cuenta que un dato quedó guardado o actualizado en SQLite; "
-            "esas confirmaciones solo las genera el sistema.\n"
+            "6. Nunca imites el formato 'Actualizado recuerdo contextual #...', "
+            "'Confirmado en SQLite:', 'Confirmación de actualización en SQLite:' "
+            "ni afirmes por tu cuenta que un dato quedó guardado, marcado o "
+            "actualizado en SQLite; esas confirmaciones solo las genera el sistema.\n"
             "7. Separa con claridad lo terminado, lo en curso y lo pendiente.\n"
             "8. Nunca listes como pendiente o por hacer algo que ya aparezca "
             "implementado o depurado en Avances o en ESTADO DEL SISTEMA "
@@ -139,16 +164,35 @@ class LocalBrain:
             if self.debug:
                 logger.debug("Nexus generando respuesta con %s", self.model)
 
-            response = self.client.chat(
-                model=self.model,
-                messages=messages,
-                options={"temperature": self.reply_temperature},
-            )
+            options = {
+                "temperature": self.reply_temperature,
+                "repeat_penalty": self.repeat_penalty,
+            }
+            try:
+                response = self.client.chat(
+                    model=self.model,
+                    messages=messages,
+                    options=options,
+                )
+            except TypeError:
+                response = self.client.chat(
+                    model=self.model,
+                    messages=messages,
+                    options={"temperature": self.reply_temperature},
+                )
 
             raw_content = response["message"]["content"]
             if message.lstrip().startswith("{") or "Devuelve exclusivamente una lista JSON" in message:
                 return _strip_think_blocks(raw_content)
-            return _clean_output_text(raw_content)
+
+            cleaned = _clean_output_text(raw_content)
+            if _FAKE_CONFIRM_RE.search(cleaned):
+                logger.warning("Respuesta neutralizada por imitar confirmación de SQLite: %s", cleaned)
+                return (
+                    "El sistema no emitió una confirmación de escritura en SQLite "
+                    "para este turno; no asumas que el cambio quedó aplicado."
+                )
+            return cleaned
 
         except Exception as error:
             logger.exception("Error al comunicar con Ollama")
@@ -213,9 +257,9 @@ Reglas:
 1. No conviertas dudas reales o consultas de información en hechos.
 2. No inventes relaciones ni atributos.
 3. Ignora saludos, confirmaciones o relleno.
-4. Usa categorías amplias y estables para "topic" (por ejemplo: Vehículos, Motocicletas, Personas, Familia, Ubicación, Proyectos, Universidad, Estudio, Preferencias). Nunca uses el nombre del modelo o cilindraje como "topic".
+4. Usa categorías amplias y estables para "topic" (por ejemplo: Vehículos, Motocicletas, Personas, Familia, Ubicación, Proyectos, Universidad, Estudio, Preferencias, Actividades). Nunca uses el nombre del modelo o cilindraje como "topic".
 5. Si el mensaje expresa propiedad de un objeto/vehículo, usa "entity" para el objeto completo y "relationship" como "Propiedad".
-6. Si el mensaje expresa parentesco, nombre o dónde vive una persona, extrae la persona/relación en "entity" y el hecho en "context".
+6. Si el mensaje menciona a un familiar o persona con su nombre y/o lugar de residencia, usa "entity" para el nombre de la persona, "relationship" para el vínculo o "Residencia" y "context" para el hecho completo.
 7. NUNCA copies los datos de los ejemplos ficticios; extrae solo del MENSAJE.
 8. Si no hay información nueva y útil, devuelve [].
 
@@ -229,9 +273,9 @@ Ejemplos ficticios solo de formato:
   }},
   {{
     "topic": "Familia",
-    "entity": "Tío de Luis",
-    "relationship": "Residencia",
-    "context": "Vive en Chile."
+    "entity": "Camila",
+    "relationship": "Hermana menor",
+    "context": "Hermana menor del usuario; vive en Medellín."
   }}
 ]
 
@@ -244,11 +288,18 @@ Devuelve exclusivamente una lista JSON:
             response = self.client.chat(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
-                options={"temperature": 0.0, "num_predict": 240},
+                options={"temperature": 0.0, "num_predict": 512},
             )
 
             raw_output = response["message"]["content"]
             data = _extract_json_list(raw_output)
+            if self.debug and not data:
+                logger.debug(
+                    "Extracción contextual vacía o no-JSON para %r: %s",
+                    message_clean,
+                    _strip_think_blocks(raw_output)[:300],
+                )
+
             valid_memories = []
             seen = set()
 

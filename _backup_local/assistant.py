@@ -5,7 +5,12 @@ import unicodedata
 
 from config import Settings
 from core.memory import Memory
-from local.local_brain import LocalBrain, _extract_json_list, _strip_think_blocks
+from local.local_brain import (
+    LocalBrain,
+    _FAKE_CONFIRM_RE,
+    _extract_json_list,
+    _strip_think_blocks,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +37,35 @@ _TOPIC_CANONICAL_MAP = {
     "preferencias": "Preferencias",
     "preferencia": "Preferencias",
 }
+
+_VEHICLE_TOPICS = {"motocicletas", "vehiculos"}
+
+_LEADING_ARTICLE_RE = re.compile(
+    r"^(?:el|la|los|las|un|una|unos|unas|su|sus)\s+",
+    flags=re.IGNORECASE,
+)
+
+_VEHICLE_REPLACE_RE = re.compile(
+    r"\b(?P<owner>[a-záéíóúñ]{2,})\s+"
+    r"(?:vendio|vendió|cambio|cambió|reemplazo|reemplazó)\s+"
+    r"(?:la|el|su|una|un)?\s*(?P<old_vehicle>.+?)\s+"
+    r"(?:y\s+ahora\s+(?:tiene|maneja|usa)|por\s+(?:una|un|el|la)?)\s+"
+    r"(?P<new_vehicle>.+)$",
+    flags=re.IGNORECASE,
+)
+
+_VEHICLE_EXPLICIT_SWAP_RE = re.compile(
+    r"\b(?:cambia|actualiza|corrige)\s+(?:la\s+moto|el\s+vehiculo|el\s+vehículo)?\s*"
+    r"(?P<old_vehicle>.+?)\s*(?:,?\s*(?:ya\s+que\s+(?:el|ella|kike)?\s*(?:tiene\s+nuevamente|volvio\s+a\s+tener|recupero)|por)\s+)"
+    r"(?P<new_vehicle>.+)$",
+    flags=re.IGNORECASE,
+)
+
+_VEHICLE_RETURN_RE = re.compile(
+    r"\b(?:(?P<owner>[a-záéíóúñ]{2,})\s+)?(?:volvio|volvió|regreso|regresó)\s+a\s+tener\s+"
+    r"(?:la|el|su|una|un)?\s*(?P<vehicle>.+)$",
+    flags=re.IGNORECASE,
+)
 
 
 def _extract_json_object(text: str) -> dict:
@@ -80,6 +114,7 @@ class PersonalAssistant:
             f"Proyectos con pendientes: {pending_label}. "
             "Módulos activos: local_brain, memory, confirmaciones. "
             "Módulos inactivos: web_search, voz, ui, mysql. "
+            "Memoria contextual: ya implementada y activa; no la marques como pendiente. "
             "Regla: no declares capacidades fuera de este inventario."
         )
         return ("estado_sistema", summary)
@@ -137,7 +172,6 @@ class PersonalAssistant:
 
         scored.sort(key=lambda item: (-item[0], -item[1]))
         selected = [item[2] for item in scored[:limit]]
-        # Conserva orden ascendente por ID para lectura consistente del modelo
         selected.sort(key=lambda m: m[0])
         return selected
 
@@ -150,28 +184,44 @@ class PersonalAssistant:
         source_id: int | None = None,
     ) -> bool:
         canon_topic = self._canonical_topic(topic)
+        norm_topic = self._normalize_text(canon_topic)
         norm_entity = self._normalize_text(entity)
         norm_rel = self._normalize_text(relationship)
         norm_ctx = self._normalize_text(context)
 
         existing = self.memory.get_contextual_memories(limit=200)
         for row in existing:
+            r_topic = self._normalize_text(row[1])
             r_entity = self._normalize_text(row[2])
             r_rel = self._normalize_text(row[3])
             r_ctx = self._normalize_text(row[4])
-            if r_entity == norm_entity and r_rel == norm_rel:
-                if r_ctx == norm_ctx:
-                    return False
-                # Evita duplicados paralelos para la misma entidad y relación
+            if (
+                r_topic == norm_topic
+                and r_entity == norm_entity
+                and r_rel == norm_rel
+                and r_ctx == norm_ctx
+            ):
+                logger.warning(
+                    "Memoria contextual omitida por duplicado exacto: %s / %s",
+                    canon_topic,
+                    entity,
+                )
                 return False
 
-        return self.memory.save_contextual_memory(
+        saved = self.memory.save_contextual_memory(
             topic=canon_topic,
             entity=entity.strip(),
             relationship=relationship.strip(),
             context=context.strip(),
             source_id=source_id,
         )
+        if not saved:
+            logger.warning(
+                "Fallo al guardar memoria contextual en SQLite: %s / %s",
+                canon_topic,
+                entity,
+            )
+        return saved
 
     def _should_skip_intent_router(self, message_clean: str, norm_msg: str) -> bool:
         greetings = {
@@ -188,6 +238,7 @@ class PersonalAssistant:
             for marker in (
                 "ya no", "ahora vive", "ahora esta", "se mudo", "corrijo",
                 "escribiste mal", "reemplaza", "vendio", "compro",
+                "volvio a tener", "cambia la moto", "actualiza la moto",
             )
         )
         return is_question and not has_explicit_mutation
@@ -222,12 +273,18 @@ Responde EXCLUSIVAMENTE con JSON:
 """
 
         try:
-            response = self.brain.client.chat(
-                model=self.settings.ollama_model,
-                messages=[{"role": "user", "content": prompt}],
-                options={"temperature": 0.0, "num_predict": 60},
-            )
-            result = _strip_think_blocks(response["message"]["content"])
+            chat_kwargs = {
+                "model": self.settings.ollama_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "options": {"temperature": 0.0, "num_predict": 256},
+            }
+            try:
+                response = self.brain.client.chat(think=False, **chat_kwargs)
+            except TypeError:
+                response = self.brain.client.chat(**chat_kwargs)
+
+            msg_obj = response.get("message", {}) if isinstance(response, dict) else {}
+            result = _strip_think_blocks(msg_obj.get("content") or "")
             data = _extract_json_object(result)
             intent = data.get("intent")
             if intent in ("update", "save", "chat"):
@@ -236,6 +293,18 @@ Responde EXCLUSIVAMENTE con JSON:
         except Exception as error:
             logger.warning("Error al clasificar intención: %s", error)
             return "chat"
+
+    def _sanitize_history_content(self, role: str, content: str) -> str:
+        if role != "assistant":
+            return content
+        if not _FAKE_CONFIRM_RE.search(content):
+            return content
+        lines = [
+            line for line in content.splitlines()
+            if not _FAKE_CONFIRM_RE.search(line)
+        ]
+        cleaned = "\n".join(lines).strip()
+        return cleaned or "Respuesta previa sin confirmación de memoria."
 
     def _build_merged_history(self, message_clean: str) -> list:
         recent = self.memory.get_recent(limit=self.settings.max_history)
@@ -246,13 +315,14 @@ Responde EXCLUSIVAMENTE con JSON:
 
         for conversation in reversed(relevant):
             role = conversation["role"]
-            content = conversation["content"]
+            content = self._sanitize_history_content(role, conversation["content"])
             key = (role, content)
             if role in ("user", "assistant") and content.strip() and key not in seen:
                 seen.add(key)
                 merged.append((role, content))
 
-        for role, content in recent:
+        for role, raw_content in recent:
+            content = self._sanitize_history_content(role, raw_content)
             key = (role, content)
             if role in ("user", "assistant") and content.strip() and key not in seen:
                 seen.add(key)
@@ -401,10 +471,12 @@ Responde EXCLUSIVAMENTE con JSON:
             "ya no", "ahora vive", "ahora esta", "se mudo",
             "cambio de", "corrijo", "escribiste mal", "no es ",
             "en realidad", "reemplaza", "vendio", "compro",
+            "volvio a tener", "cambia la moto", "actualiza la moto",
         )
         save_markers = (
             "se llama", "vive en", "esta viviendo en", "trabajo en",
             "estudio en", "mi mama", "mi papa", "mi novia", "mi hermano",
+            "mi hermana",
         )
         is_question = message_clean.endswith("?") or norm_msg.startswith((
             "que ", "quien ", "donde ", "cuando ", "como ", "cual ",
@@ -422,7 +494,7 @@ Responde EXCLUSIVAMENTE con JSON:
             elif is_question and intent == "save":
                 intent = "chat"
 
-        if self.settings.debug:
+        if self.settings.debug or self.brain.debug:
             logger.debug("Intent resuelto: %s", intent)
 
         update_miss_note = None
@@ -464,7 +536,7 @@ Responde EXCLUSIVAMENTE con JSON:
                         context=memory["context"],
                         source_id=user_message_id,
                     )
-                    if saved and self.settings.debug:
+                    if saved and (self.settings.debug or self.brain.debug):
                         logger.debug(
                             "Nexus guardó recuerdo contextual tras update vacío: %s",
                             memory["entity"],
@@ -475,13 +547,18 @@ Responde EXCLUSIVAMENTE con JSON:
             update_miss_note = (
                 "No existía un registro previo coincidente en SQLite para actualizar; "
                 "NO finjas que actualizaste ningún recuerdo ni uses el formato "
-                "'Actualizado recuerdo contextual #...'."
+                "'Actualizado recuerdo contextual #...' ni 'Confirmado en SQLite:'."
             )
         elif intent == "save":
             try:
                 contextual_memories_detected = self.brain.extract_contextual_memories(
                     message_clean
                 )
+                if not contextual_memories_detected:
+                    logger.warning(
+                        "Extracción contextual vacía en intent=save para: %r",
+                        message_clean,
+                    )
                 for memory in contextual_memories_detected:
                     saved = self._save_contextual_memory_dedup(
                         topic=memory["topic"],
@@ -490,7 +567,7 @@ Responde EXCLUSIVAMENTE con JSON:
                         context=memory["context"],
                         source_id=user_message_id,
                     )
-                    if saved and self.settings.debug:
+                    if saved and (self.settings.debug or self.brain.debug):
                         logger.debug("Nexus guardó recuerdo contextual: %s", memory["entity"])
             except Exception as error:
                 logger.warning("Error al guardar recuerdos contextuales: %s", error)
@@ -538,6 +615,18 @@ Responde EXCLUSIVAMENTE con JSON:
             history=history,
             memories=memories,
         )
+        response_norm = self._normalize_text(response or "")
+        already_warned = (
+            "no pude confirmar" in response_norm
+            or "no se emitio una confirmacion" in response_norm
+            or "no encontre un registro" in response_norm
+        )
+        if update_miss_note and _FAKE_CONFIRM_RE.search(response or "") and not already_warned:
+            logger.warning("Bloqueado eco falso de actualización tras update_miss_note.")
+            response = (
+                "No encontré un registro de vehículo compatible para actualizar en SQLite; "
+                "no se modificó ningún recuerdo."
+            )
         self.memory.save("assistant", response)
         return response
 
@@ -646,6 +735,118 @@ Responde EXCLUSIVAMENTE con JSON:
             f"\"{content}\". ¿'sí' o 'no'?"
         )
 
+    def _strip_leading_article(self, value: str) -> str:
+        return _LEADING_ARTICLE_RE.sub("", (value or "").strip()).strip()
+
+    def _format_entity_name(self, value: str) -> str:
+        cleaned = self._strip_leading_article(value) or (value or "").strip()
+        return " ".join(
+            w.upper() if len(w) <= 3 and w.isalpha() else w.capitalize()
+            for w in cleaned.split()
+        )
+
+    def _fallback_vehicle_replacement(self, message: str, memories: list) -> list:
+        """Respaldo determinista para reemplazo, corrección o retorno de vehículo."""
+        norm_msg = self._normalize_text(message)
+        vehicle_candidates = [
+            m for m in memories
+            if self._normalize_text(self._canonical_topic(m[1])) in _VEHICLE_TOPICS
+        ]
+        if not vehicle_candidates:
+            return []
+
+        match = _VEHICLE_REPLACE_RE.search(norm_msg)
+        if match:
+            owner = match.group("owner").strip()
+            old_vehicle = self._strip_leading_article(match.group("old_vehicle"))
+            new_vehicle_raw = self._strip_leading_article(match.group("new_vehicle"))
+
+            owner_matches = [
+                m for m in vehicle_candidates
+                if owner in self._normalize_text(f"{m[2]} {m[3]} {m[4]}")
+            ]
+            if not owner_matches:
+                return []
+
+            old_matches = [
+                m for m in owner_matches
+                if old_vehicle and old_vehicle in self._normalize_text(f"{m[2]} {m[4]}")
+            ]
+            target = old_matches[0] if len(old_matches) == 1 else (
+                owner_matches[0] if len(owner_matches) == 1 else None
+            )
+            if not target:
+                return []
+
+            new_entity = self._format_entity_name(new_vehicle_raw or match.group("new_vehicle"))
+            old_entity = self._format_entity_name(target[2])
+            return [{
+                "memory_id": target[0],
+                "topic": self._canonical_topic(target[1]),
+                "entity": new_entity,
+                "relationship": target[3].strip() or "Propiedad",
+                "context": (
+                    f"Propiedad actual de {owner.capitalize()} "
+                    f"(reemplaza {old_entity}, reportado como vendido)."
+                ),
+                "reason": "Respaldo determinista por reemplazo explícito de vehículo.",
+                "evidence": message,
+            }]
+
+        swap_match = _VEHICLE_EXPLICIT_SWAP_RE.search(norm_msg)
+        if swap_match:
+            old_vehicle = self._strip_leading_article(swap_match.group("old_vehicle"))
+            new_vehicle_raw = self._strip_leading_article(swap_match.group("new_vehicle"))
+            candidates = [
+                m for m in vehicle_candidates
+                if "kike" in self._normalize_text(f"{m[2]} {m[3]} {m[4]}")
+            ] or vehicle_candidates
+            target = next(
+                (m for m in candidates if old_vehicle and old_vehicle in self._normalize_text(f"{m[2]} {m[4]}")),
+                candidates[0] if len(candidates) == 1 else None,
+            )
+            if not target:
+                return []
+            new_entity = self._format_entity_name(new_vehicle_raw or swap_match.group("new_vehicle"))
+            old_entity = self._format_entity_name(target[2])
+            return [{
+                "memory_id": target[0],
+                "topic": self._canonical_topic(target[1]),
+                "entity": new_entity,
+                "relationship": target[3].strip() or "Propiedad",
+                "context": f"Propiedad actual de Kike (reemplaza {old_entity}).",
+                "reason": "Respaldo determinista por corrección explícita de vehículo.",
+                "evidence": message,
+            }]
+
+        return_match = _VEHICLE_RETURN_RE.search(norm_msg)
+        if return_match:
+            owner = (return_match.group("owner") or "kike").strip()
+            vehicle_raw = self._strip_leading_article(return_match.group("vehicle"))
+            candidates = [
+                m for m in vehicle_candidates
+                if owner in self._normalize_text(f"{m[2]} {m[3]} {m[4]}")
+            ] or vehicle_candidates
+            target = candidates[0] if len(candidates) == 1 else next(
+                (m for m in candidates if owner == "kike"),
+                None,
+            )
+            if not target:
+                return []
+            new_entity = self._format_entity_name(vehicle_raw or return_match.group("vehicle"))
+            prev_entity = self._format_entity_name(target[2])
+            return [{
+                "memory_id": target[0],
+                "topic": self._canonical_topic(target[1]),
+                "entity": new_entity,
+                "relationship": target[3].strip() or "Propiedad",
+                "context": f"Propiedad actual de {owner.capitalize()} (retorna tras {prev_entity}).",
+                "reason": "Respaldo determinista por retorno explícito de vehículo.",
+                "evidence": message,
+            }]
+
+        return []
+
     def _detect_contextual_updates(self, message, memories):
         if not memories:
             return []
@@ -670,8 +871,13 @@ MENSAJE EXACTO DEL USUARIO:
 RECUERDOS EXISTENTES:
 {json.dumps(memories_information, ensure_ascii=False)}
 
-Si el usuario corrige, reemplaza o actualiza un recuerdo existente, devuelve EXCLUSIVAMENTE una lista JSON con elementos que contengan:
+Si el usuario corrige, reemplaza, vende o actualiza un recuerdo existente, devuelve EXCLUSIVAMENTE una lista JSON con elementos que contengan:
 memory_id (int), topic (str), entity (str), relationship (str), context (str), reason (str), evidence (str).
+
+Reglas críticas:
+1. NO asocies cambios de vehículos/motocicletas a registros de personas, familia o ubicación.
+2. Si el mensaje indica que una persona vendió, cambió o reemplazó un vehículo por otro y existe un registro de vehículo/motocicleta de esa misma persona, propón actualizar ese memory_id (actualizando entity al vehículo vigente y reflejando el anterior como vendido/reemplazado en context).
+3. Conserva el topic canónico del registro original salvo que sea claramente erróneo.
 
 Ejemplo ficticio solo de formato:
 [
@@ -686,26 +892,49 @@ Ejemplo ficticio solo de formato:
   }}
 ]
 
-NUNCA copies el ejemplo ficticio. Si no hay corrección explícita, devuelve [].
+NUNCA copies el ejemplo ficticio. Si no hay corrección explícita sobre un registro compatible, devuelve [].
 """
 
         try:
-            response = self.brain.client.chat(
-                model=self.settings.ollama_model,
-                messages=[{"role": "user", "content": prompt}],
-                options={"temperature": 0.1, "num_predict": 320},
-            )
-            result = _strip_think_blocks(response["message"]["content"])
-            if self.settings.debug:
+            chat_kwargs = {
+                "model": self.settings.ollama_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "options": {"temperature": 0.0, "num_predict": 1024},
+            }
+            try:
+                response = self.brain.client.chat(think=False, **chat_kwargs)
+            except TypeError:
+                response = self.brain.client.chat(**chat_kwargs)
+
+            msg_obj = response.get("message", {}) if isinstance(response, dict) else {}
+            raw_content = msg_obj.get("content") or ""
+            result = _strip_think_blocks(raw_content)
+
+            if not result.strip():
+                thinking_preview = (msg_obj.get("thinking") or "")[:200]
+                logger.warning(
+                    "Corrección contextual sin content (posible saturación en thinking). preview=%r",
+                    thinking_preview,
+                )
+                return self._fallback_vehicle_replacement(message, memories)
+
+            if self.settings.debug or self.brain.debug:
                 logger.debug("Respuesta corrección contextual: %s", result)
 
             data = _extract_json_list(result)
-            if not isinstance(data, list):
-                return []
+            if not isinstance(data, list) or not data:
+                if self.settings.debug or self.brain.debug:
+                    logger.debug("Corrección contextual vacía para mensaje: %r", message)
+                return self._fallback_vehicle_replacement(message, memories)
 
             existing_ids = {memory[0] for memory in memories}
             valid_updates = []
             processed_ids = set()
+            vehicle_words = {
+                "moto", "motocicleta", "vehiculo", "hero", "hunk", "pulsar",
+                "bajaj", "honda", "nx", "cb190", "suzuki", "sx", "gixxer",
+                "vendio", "compro", "cambio", "reemplazo",
+            }
 
             for item in data:
                 if not isinstance(item, dict):
@@ -733,29 +962,67 @@ NUNCA copies el ejemplo ficticio. Si no hay corrección explícita, devuelve [].
                     continue
 
                 original_memory = next(m for m in memories if m[0] == memory_id)
+
+                msg_tokens = {
+                    t for t in self._normalize_text(f"{message} {entity} {context}").split()
+                    if len(t) >= 3
+                }
+                orig_tokens = {
+                    t for t in self._normalize_text(
+                        f"{original_memory[1]} {original_memory[2]} {original_memory[3]} {original_memory[4]}"
+                    ).split()
+                    if len(t) >= 3
+                }
+
+                msg_has_vehicle = bool(msg_tokens & vehicle_words)
+                orig_has_vehicle = bool(orig_tokens & vehicle_words)
+
+                if msg_has_vehicle and not orig_has_vehicle:
+                    logger.warning(
+                        "Actualización descartada por cruce de dominio: msg=%r -> memory_id=%s (%r)",
+                        message,
+                        memory_id,
+                        original_memory[2],
+                    )
+                    continue
+
+                if not (msg_tokens & orig_tokens):
+                    logger.warning(
+                        "Actualización descartada por falta de solapamiento léxico: msg=%r -> memory_id=%s (%r)",
+                        message,
+                        memory_id,
+                        original_memory[2],
+                    )
+                    continue
+
+                canon_topic = self._canonical_topic(original_memory[1] or topic)
+                clean_entity = self._format_entity_name(entity)
+                clean_rel = relationship.strip()
+                clean_ctx = context.strip()
+
                 if (
-                    self._normalize_text(entity) == self._normalize_text(original_memory[2])
-                    and self._normalize_text(relationship) == self._normalize_text(original_memory[3])
-                    and self._normalize_text(context) == self._normalize_text(original_memory[4])
+                    self._normalize_text(clean_entity) == self._normalize_text(original_memory[2])
+                    and self._normalize_text(clean_rel) == self._normalize_text(original_memory[3])
+                    and self._normalize_text(clean_ctx) == self._normalize_text(original_memory[4])
                 ):
                     continue
 
                 valid_updates.append({
                     "memory_id": memory_id,
-                    "topic": self._canonical_topic(topic),
-                    "entity": entity.strip(),
-                    "relationship": relationship.strip(),
-                    "context": context.strip(),
+                    "topic": canon_topic,
+                    "entity": clean_entity,
+                    "relationship": clean_rel,
+                    "context": clean_ctx,
                     "reason": reason.strip(),
                     "evidence": evidence.strip() if isinstance(evidence, str) else message,
                 })
                 processed_ids.add(memory_id)
 
-            return valid_updates
+            return valid_updates or self._fallback_vehicle_replacement(message, memories)
 
         except Exception as error:
             logger.warning("Error al detectar correcciones contextuales: %s", error)
-            return []
+            return self._fallback_vehicle_replacement(message, memories)
 
     def _is_completion_message(self, message):
         phrases = (

@@ -73,12 +73,14 @@ class LocalBrain:
         max_history: int = 20,
         debug: bool = False,
         reply_temperature: float = 0.5,
+        repeat_penalty: float = 1.15,
     ):
         self.model = model
         self.host = host
         self.max_history = max_history
         self.debug = debug
         self.reply_temperature = reply_temperature
+        self.repeat_penalty = repeat_penalty
         self.client = ollama.Client(host=host)
 
     def _build_system_message(self, memories=None) -> str:
@@ -96,6 +98,8 @@ class LocalBrain:
             "- Mantén respuestas claras y conversacionales, sin relleno vacío.\n"
             "- Evita cierres de cortesía genéricos como '¿Necesitas algo más?'.\n"
             "- Evita asteriscos dobles (**), encabezados pesados o listas largas innecesarias.\n"
+            "- Responde siempre al último mensaje del usuario; NO repitas ni recicles "
+            "respuestas anteriores si el usuario cambió de tema o dio una aclaración.\n"
             "- Ante preguntas sobre cómo estás o cómo te sientes, NO respondas "
             "'Estoy en desarrollo'. Reconoce con naturalidad que no tienes emociones "
             "humanas y comenta tu estado real (modelo local, memoria SQLite, "
@@ -160,11 +164,22 @@ class LocalBrain:
             if self.debug:
                 logger.debug("Nexus generando respuesta con %s", self.model)
 
-            response = self.client.chat(
-                model=self.model,
-                messages=messages,
-                options={"temperature": self.reply_temperature},
-            )
+            options = {
+                "temperature": self.reply_temperature,
+                "repeat_penalty": self.repeat_penalty,
+            }
+            try:
+                response = self.client.chat(
+                    model=self.model,
+                    messages=messages,
+                    options=options,
+                )
+            except TypeError:
+                response = self.client.chat(
+                    model=self.model,
+                    messages=messages,
+                    options={"temperature": self.reply_temperature},
+                )
 
             raw_content = response["message"]["content"]
             if message.lstrip().startswith("{") or "Devuelve exclusivamente una lista JSON" in message:
@@ -242,7 +257,7 @@ Reglas:
 1. No conviertas dudas reales o consultas de información en hechos.
 2. No inventes relaciones ni atributos.
 3. Ignora saludos, confirmaciones o relleno.
-4. Usa categorías amplias y estables para "topic" (por ejemplo: Vehículos, Motocicletas, Personas, Familia, Ubicación, Proyectos, Universidad, Estudio, Preferencias). Nunca uses el nombre del modelo o cilindraje como "topic".
+4. Usa categorías amplias y estables para "topic" (por ejemplo: Vehículos, Motocicletas, Personas, Familia, Ubicación, Proyectos, Universidad, Estudio, Preferencias, Actividades). Nunca uses el nombre del modelo o cilindraje como "topic".
 5. Si el mensaje expresa propiedad de un objeto/vehículo, usa "entity" para el objeto completo y "relationship" como "Propiedad".
 6. Si el mensaje menciona a un familiar o persona con su nombre y/o lugar de residencia, usa "entity" para el nombre de la persona, "relationship" para el vínculo o "Residencia" y "context" para el hecho completo.
 7. NUNCA copies los datos de los ejemplos ficticios; extrae solo del MENSAJE.

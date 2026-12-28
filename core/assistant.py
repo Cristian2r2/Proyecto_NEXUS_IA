@@ -5,6 +5,11 @@ import unicodedata
 
 from config import Settings
 from core.memory import Memory
+
+try:
+    from core.web_search import WebSearcher
+except ImportError:
+    WebSearcher = None
 from local.local_brain import (
     LocalBrain,
     _FAKE_CONFIRM_RE,
@@ -84,7 +89,11 @@ def _extract_json_object(text: str) -> dict:
 
 class PersonalAssistant:
 
-    def __init__(self, settings: Settings | None = None):
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        voice_active: bool = False,
+    ):
         self.settings = settings or Settings.from_env()
         self.brain = LocalBrain(
             model=self.settings.ollama_model,
@@ -94,10 +103,25 @@ class PersonalAssistant:
         )
         self.memory = Memory(database_path=self.settings.database_path)
         self.pending_action = None
+        self.web_searcher = WebSearcher(timeout=15) if WebSearcher else None
+        self.voice_active = voice_active
 
     def close(self):
         if hasattr(self, "memory") and self.memory:
             self.memory.close()
+
+    def _module_lists(self) -> tuple[str, str]:
+        active = ["local_brain", "memory", "confirmaciones"]
+        inactive = ["ui", "mysql"]
+        if self.web_searcher:
+            active.append("web_search")
+        else:
+            inactive.append("web_search")
+        if self.voice_active:
+            active.append("voz")
+        else:
+            inactive.insert(0, "voz")
+        return ", ".join(active), ", ".join(inactive)
 
     def _system_state_entry(self) -> tuple[str, str]:
         """Inventario real del sistema para anclar respuestas y evitar contradicciones."""
@@ -106,14 +130,15 @@ class PersonalAssistant:
         pending_type = self.pending_action["type"] if self.pending_action else "ninguna"
         pending_projects = [p[1] for p in projects if (p[6] or "").strip()]
         pending_label = ", ".join(pending_projects[:3]) if pending_projects else "ninguno"
+        active_str, inactive_str = self._module_lists()
 
         summary = (
             f"Motor: ollama:{self.settings.ollama_model}. "
             f"Persistencia: sqlite ({len(memories)} recuerdos, {len(projects)} proyectos). "
             f"Acción pendiente: {pending_type}. "
             f"Proyectos con pendientes: {pending_label}. "
-            "Módulos activos: local_brain, memory, confirmaciones. "
-            "Módulos inactivos: web_search, voz, ui, mysql. "
+            f"Módulos activos: {active_str}. "
+            f"Módulos inactivos: {inactive_str}. "
             "Memoria contextual: ya implementada y activa; no la marques como pendiente. "
             "Regla: no declares capacidades fuera de este inventario."
         )
@@ -131,15 +156,47 @@ class PersonalAssistant:
         )
         return any(t in normalized for t in triggers)
 
+    def _needs_web_search(self, norm_msg: str) -> bool:
+        triggers = (
+            "busca en internet",
+            "busca en la web",
+            "en internet",
+            "en la web",
+            "precio",
+            "cuanto cuesta",
+            "cuanto vale",
+            "tarifa",
+            "soat",
+            "noticias",
+            "hoy",
+            "actualmente",
+            "2026",
+            "dolar",
+            "trm",
+            "clima",
+        )
+        return any(t in norm_msg for t in triggers)
+
+    def _build_web_query(self, query: str) -> str:
+        cleaned = re.sub(
+            r"\b(busca en internet|busca en la web|buscar en internet|buscar en la web|en internet|en la web|por favor|cuanto esta|cuánto está|cuanto cuesta|cuánto cuesta|cuanto vale|cuánto vale|dime|cual es|cuál es|hoy|actualmente)\b",
+            " ",
+            query,
+            flags=re.IGNORECASE,
+        )
+        cleaned = " ".join(cleaned.split()).strip(" ?¿!¡.,")
+        return cleaned or query.strip()
+
     def _format_status_response(self) -> str:
         memories = self.memory.get_memories_with_ids()
         projects = self.memory.get_projects()
         pending = self.pending_action["type"] if self.pending_action else "ninguna"
+        active_str, inactive_str = self._module_lists()
         return (
             f"Núcleo local activo con {self.settings.ollama_model} y SQLite "
             f"({len(memories)} recuerdos, {len(projects)} proyectos). "
-            "Activos: memoria, cerebro local, confirmaciones. "
-            "Inactivos: búsqueda web, voz, interfaz gráfica, MySQL. "
+            f"Activos: {active_str}. "
+            f"Inactivos: {inactive_str}. "
             f"Acción pendiente: {pending}."
         )
 
@@ -609,6 +666,22 @@ Responde EXCLUSIVAMENTE con JSON:
                 ))
         except Exception as error:
             logger.warning("No se pudieron recuperar recuerdos contextuales: %s", error)
+
+        if self.web_searcher and self._needs_web_search(norm_msg):
+            try:
+                web_query = self._build_web_query(message_clean)
+                results = self.web_searcher.search(web_query)
+                if not results:
+                    response = (
+                        "No pude obtener resultados de búsqueda en internet en este momento, "
+                        "así que prefiero no darte un dato desactualizado o inventado."
+                    )
+                    self.memory.save("assistant", response)
+                    return response
+                web_context = self.web_searcher.build_context_block(web_query)
+                memories.append(("busqueda_web", web_context))
+            except Exception as error:
+                logger.warning("Error al ejecutar búsqueda web: %s", error)
 
         response = self.brain.reply(
             message_clean,
