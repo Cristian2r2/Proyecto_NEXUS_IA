@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NEXUS — Prueba Web</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --user: #0284c7;
+      --bot: #334155;
+      --border: #475569;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      padding: 16px;
+    }
+    .app { width: 100%; max-width: 760px; display: flex; flex-direction: column; gap: 12px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .col { display: flex; flex-direction: column; gap: 8px; }
+    input, button { border-radius: 8px; border: 1px solid var(--border); padding: 10px 12px; font-size: 14px; }
+    input { background: var(--bg); color: var(--text); flex: 1; min-width: 180px; }
+    button { background: var(--accent); color: #0f172a; font-weight: 600; cursor: pointer; border: none; }
+    button.secondary { background: transparent; color: var(--text); border: 1px solid var(--border); }
+    .chat-box { height: 58vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
+    .msg { max-width: 85%; padding: 10px 12px; border-radius: 10px; white-space: pre-wrap; line-height: 1.4; }
+    .msg.user { align-self: flex-end; background: var(--user); }
+    .msg.bot { align-self: flex-start; background: var(--bot); }
+    .muted { color: var(--muted); font-size: 13px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="card col">
+      <div class="row">
+        <strong>NEXUS</strong>
+        <span id="status" class="muted">Sin sesión</span>
+      </div>
+      <div class="row">
+        <input id="apiUrl" type="url" placeholder="URL API (ej. http://127.0.0.1:8000)" />
+        <button class="secondary" id="saveApiBtn" type="button">Guardar URL</button>
+      </div>
+    </div>
+
+    <div id="authCard" class="card col">
+      <div class="row">
+        <button id="tabLogin" type="button">Iniciar sesión</button>
+        <button id="tabRegister" class="secondary" type="button">Crear cuenta</button>
+      </div>
+      <div id="nameRow" class="row hidden">
+        <input id="nameInput" type="text" placeholder="Nombre (ej. Kike)" />
+      </div>
+      <div class="row">
+        <input id="emailInput" type="email" placeholder="Correo" />
+        <input id="passwordInput" type="password" placeholder="Contraseña (mín. 8)" />
+        <button id="authSubmitBtn" type="button">Entrar</button>
+      </div>
+      <div id="authError" class="muted"></div>
+    </div>
+
+    <div id="chatCard" class="card col hidden">
+      <div class="row" style="justify-content: space-between;">
+        <span id="userLabel" class="muted"></span>
+        <div class="row">
+          <button class="secondary" id="ttsToggleBtn" type="button">Voz: ON</button>
+          <button class="secondary" id="logoutBtn" type="button">Cerrar sesión</button>
+        </div>
+      </div>
+
+      <div id="chatBox" class="chat-box"></div>
+
+      <form id="chatForm" class="row">
+        <input id="msgInput" type="text" placeholder="Escribe un mensaje..." autocomplete="off" />
+        <button class="secondary" id="micBtn" type="button">Mic</button>
+        <button type="submit">Enviar</button>
+      </form>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let mode = "login";
+    let ttsEnabled = true;
+
+    const defaultApi = window.location.origin.startsWith("http")
+      ? window.location.origin
+      : "http://127.0.0.1:8000";
+
+    $("apiUrl").value = localStorage.getItem("nexus_api_url") || defaultApi;
+
+    function getApiUrl() {
+      return ($("apiUrl").value || defaultApi).trim().replace(/\/+$/, "");
+    }
+    function getToken() { return localStorage.getItem("nexus_token") || ""; }
+    function setSession(token, user) {
+      localStorage.setItem("nexus_token", token);
+      localStorage.setItem("nexus_user", JSON.stringify(user));
+      renderAuthState();
+    }
+    function clearSession() {
+      localStorage.removeItem("nexus_token");
+      localStorage.removeItem("nexus_user");
+      $("chatBox").innerHTML = "";
+      renderAuthState();
+    }
+    function appendMsg(role, text) {
+      const div = document.createElement("div");
+      div.className = `msg ${role}`;
+      div.textContent = text;
+      $("chatBox").appendChild(div);
+      $("chatBox").scrollTop = $("chatBox").scrollHeight;
+    }
+    async function loadHistory() {
+      const token = getToken();
+      if (!token) return;
+      try {
+        const res = await fetch(`${getApiUrl()}/history`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.status === 401) { clearSession(); return; }
+        if (!res.ok) return;
+        const data = await res.json();
+        $("chatBox").innerHTML = "";
+        for (const msg of (data.messages || [])) {
+          const role = msg.role === "assistant" ? "bot" : "user";
+          appendMsg(role, msg.content);
+        }
+      } catch (_) {
+        // Si falla la red al cargar, no borra la sesión
+      }
+    }
+    function renderAuthState() {
+      const token = getToken();
+      const rawUser = localStorage.getItem("nexus_user");
+      if (token && rawUser) {
+        const user = JSON.parse(rawUser);
+        $("authCard").classList.add("hidden");
+        $("chatCard").classList.remove("hidden");
+        $("status").textContent = "Conectado";
+        $("userLabel").textContent = `${user.name} (${user.email})`;
+        loadHistory();
+      } else {
+        $("authCard").classList.remove("hidden");
+        $("chatCard").classList.add("hidden");
+        $("status").textContent = "Sin sesión";
+      }
+    }
+    function speakText(text) {
+      if (!ttsEnabled || !("speechSynthesis" in window)) return;
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = "es-CO";
+      window.speechSynthesis.speak(utter);
+    }
+
+    $("saveApiBtn").addEventListener("click", () => {
+      localStorage.setItem("nexus_api_url", getApiUrl());
+      $("status").textContent = "URL guardada";
+    });
+    $("tabLogin").addEventListener("click", () => {
+      mode = "login";
+      $("nameRow").classList.add("hidden");
+      $("authSubmitBtn").textContent = "Entrar";
+      $("tabLogin").classList.remove("secondary");
+      $("tabRegister").classList.add("secondary");
+    });
+    $("tabRegister").addEventListener("click", () => {
+      mode = "register";
+      $("nameRow").classList.remove("hidden");
+      $("authSubmitBtn").textContent = "Registrarme";
+      $("tabRegister").classList.remove("secondary");
+      $("tabLogin").classList.add("secondary");
+    });
+    $("authSubmitBtn").addEventListener("click", async () => {
+      $("authError").textContent = "";
+      const path = mode === "login" ? "/auth/login" : "/auth/register";
+      const body = { email: $("emailInput").value.trim(), password: $("passwordInput").value };
+      if (mode === "register") body.name = $("nameInput").value.trim();
+      try {
+        const res = await fetch(`${getApiUrl()}${path}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Error de autenticación");
+        setSession(data.access_token, { id: data.user_id, name: data.name, email: data.email });
+      } catch (err) {
+        $("authError").textContent = err.message;
+      }
+    });
+    $("logoutBtn").addEventListener("click", clearSession);
+    $("ttsToggleBtn").addEventListener("click", () => {
+      ttsEnabled = !ttsEnabled;
+      $("ttsToggleBtn").textContent = `Voz: ${ttsEnabled ? "ON" : "OFF"}`;
+      if (!ttsEnabled && "speechSynthesis" in window) window.speechSynthesis.cancel();
+    });
+    $("chatForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const message = $("msgInput").value.trim();
+      if (!message) return;
+      $("msgInput").value = "";
+      appendMsg("user", message);
+      try {
+        const res = await fetch(`${getApiUrl()}/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` },
+          body: JSON.stringify({ message }),
+        });
+        if (res.status === 401) { clearSession(); return; }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Error al consultar /chat");
+        appendMsg("bot", data.reply);
+        speakText(data.reply);
+      } catch (err) {
+        appendMsg("bot", `Error: ${err.message}`);
+      }
+    });
+
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      $("micBtn").disabled = true;
+      $("micBtn").title = "Micrófono no soportado en este navegador";
+    } else {
+      $("micBtn").addEventListener("click", () => {
+        const rec = new SpeechRec();
+        rec.lang = "es-CO";
+        rec.interimResults = false;
+        $("micBtn").textContent = "...";
+        rec.onresult = (ev) => {
+          $("msgInput").value = ev.results[0][0].transcript;
+          $("chatForm").requestSubmit();
+        };
+        rec.onerror = () => { $("micBtn").textContent = "Mic"; };
+        rec.onend = () => { $("micBtn").textContent = "Mic"; };
+        rec.start();
+      });
+    }
+    renderAuthState();
+  </script>
+</body>
+</html>
