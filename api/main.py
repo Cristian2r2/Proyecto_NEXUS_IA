@@ -8,6 +8,7 @@ from fastapi.responses import FileResponse
 from api.auth import create_access_token, get_current_user_id, hash_password, verify_password
 from api.db import get_db
 from api.schemas import AuthResponse, ChatRequest, ChatResponse, LoginRequest, RegisterRequest
+from core.web_search import WebSearcher
 
 app = FastAPI(title="NEXUS Cloud API", version="0.1.0")
 
@@ -22,6 +23,37 @@ app.add_middleware(
 DEFAULT_LLM_API_URL = "https://api.openai.com/v1/chat/completions"
 DEFAULT_LLM_MODEL = "gpt-4o-mini"
 WEB_INDEX = Path(__file__).resolve().parent.parent / "web" / "index.html"
+
+web_searcher = WebSearcher(default_max_results=3, region="co-es", timeout=6)
+
+_WEB_TRIGGER_WORDS = (
+    "busca",
+    "buscar",
+    "internet",
+    "web",
+    "actual",
+    "actualidad",
+    "hoy",
+    "noticia",
+    "noticias",
+    "precio",
+    "cotización",
+    "cotizacion",
+    "dólar",
+    "dolar",
+    "mundial",
+    "partido",
+    "resultado",
+    "ganó",
+    "gano",
+    "2025",
+    "2026",
+)
+
+
+def _needs_web_search(text: str) -> bool:
+    low = text.lower()
+    return any(word in low for word in _WEB_TRIGGER_WORDS)
 
 
 @app.get("/")
@@ -137,6 +169,15 @@ def chat(req: ChatRequest, user_id: int = Depends(get_current_user_id)):
             )
         conn.commit()
 
+    web_context = ""
+    if _needs_web_search(message):
+        try:
+            block = web_searcher.build_context_block(message)
+            if "Fuente:" in block:
+                web_context = block
+        except Exception:
+            web_context = ""
+
     mem_lines = "\n".join(f"- [{m['category']}] {m['content']}" for m in mems)
     system_prompt = (
         "Tu identidad es exclusivamente NEXUS, una inteligencia artificial y asistente personal "
@@ -147,8 +188,11 @@ def chat(req: ChatRequest, user_id: int = Depends(get_current_user_id)):
         "- Si te preguntan quién eres, quién te creó o qué sabes de ustedes, responde que eres NEXUS, "
         "un proyecto creado por Cristian y Kike inspirado en las IA de Tony Stark.\n"
         "- Nunca digas que eres Flint, ni menciones a Recursive, OpenRouter ni a ningún otro modelo o empresa creadora.\n"
+        "- Si se incluyen resultados de internet, úsalos para responder con precisión y cita la fuente cuando aplique; "
+        "no inventes enlaces.\n"
         "- Usa únicamente los recuerdos del usuario actual cuando sean relevantes:\n"
         f"{mem_lines or '(sin recuerdos aún)'}"
+        f"{web_context}"
     )
 
     messages = [{"role": "system", "content": system_prompt}]
@@ -169,7 +213,7 @@ def chat(req: ChatRequest, user_id: int = Depends(get_current_user_id)):
         "Content-Type": "application/json",
     }
     if "openrouter.ai" in api_url:
-        headers["HTTP-Referer"] = "http://127.0.0.1:8000"
+        headers["HTTP-Referer"] = "https://proyecto-nexus-ia.onrender.com"
         headers["X-Title"] = "NEXUS Cloud API"
 
     payload = {"model": model, "messages": messages, "temperature": 0.4}
